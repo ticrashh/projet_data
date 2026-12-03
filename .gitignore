@@ -27,3 +27,6 @@ checkpoints/
 # Éditeurs
 .vscode/
 .idea/
+
+# Documents personnels (non publiés)
+Cahier des charges*.md
