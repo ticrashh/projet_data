@@ -1,0 +1,56 @@
+"""Tests anti-fuite : aucune prévision ne doit dépendre d'une information future.
+
+Lancer avec : python -m pytest
+"""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.models.har import HAR, har_features
+from src.models.naive import Naive
+from src.splits import walk_forward
+
+
+@pytest.fixture
+def var():
+    rng = np.random.default_rng(0)
+    idx = pd.bdate_range("2000-01-03", "2026-12-02")
+    log_v = np.zeros(len(idx))
+    for t in range(1, len(idx)):  # AR(1) sur le log : série persistante
+        log_v[t] = 0.95 * log_v[t - 1] + 0.3 * rng.standard_normal()
+    return pd.Series(np.exp(log_v - 10), index=idx)
+
+
+def test_folds_are_chronological(var):
+    folds = list(walk_forward(var.index, freq="MS"))
+    assert len(folds) > 100
+    for f in folds:
+        train, test = var.index[f.fit_mask(var.index)], var.index[f.test_mask(var.index)]
+        assert train.max() < test.min()
+        assert f.val_start < f.test_start
+    # Les périodes de test se suivent sans trou ni chevauchement
+    tests = [var.index[f.test_mask(var.index)] for f in folds]
+    assert sum(len(t) for t in tests) == (var.index >= "2017-01-01").sum()
+
+
+@pytest.mark.parametrize("model_cls", [Naive, HAR])
+def test_forecast_ignores_target_day_and_future(model_cls, var):
+    """Modifier la valeur du jour d et après ne doit pas changer la prévision du jour d."""
+    d = pd.Timestamp("2020-03-16")
+    model = model_cls().fit(var[var.index < "2020-01-01"])
+    before = model.predict(var).loc[d]
+
+    shocked = var.copy()
+    shocked[shocked.index >= d] *= 50
+    after = model.predict(shocked).loc[d]
+    assert before == pytest.approx(after)
+
+
+def test_har_features_use_only_past(var):
+    X = har_features(var)
+    d = var.index[100]
+    past = var.iloc[:100]
+    assert X.loc[d, "log_rv_d"] == pytest.approx(np.log(past.iloc[-1]))
+    assert X.loc[d, "log_rv_w"] == pytest.approx(np.log(past.iloc[-5:].mean()))
+    assert X.loc[d, "log_rv_m"] == pytest.approx(np.log(past.iloc[-22:].mean()))

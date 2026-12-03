@@ -2,12 +2,11 @@
 yfinance==1.8.0
 pandas==3.1.2
 numpy==2.4.6
-# À ajouter au fil du projet (versions à figer avec `pip freeze`) :
-# statsmodels   # HAR
-# torch         # PatchTST
-
-# arch          # GARCH (extension)
-# Figures et notebooks
+# Modèles
+statsmodels==0.15.0   # HAR
+# Figures, notebooks, tests
 matplotlib==3.11.2
 jupyter==1.1.1
 ipykernel==7.4.0
+pytest==9.2.0
+# À ajouter plus tard : torch (PatchTST), arch (GARCH, extension)
