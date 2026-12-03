@@ -1,0 +1,9 @@
+# Données
+yfinance==1.8.0
+pandas==3.1.2
+numpy==2.4.6
+# À ajouter au fil du projet (versions à figer avec `pip freeze`) :
+# statsmodels   # HAR
+# torch         # PatchTST
+# matplotlib    # figures
+# arch          # GARCH (extension)

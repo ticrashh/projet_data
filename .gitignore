@@ -1,0 +1,29 @@
+# Données brutes et intermédiaires : regénérées par data/download.py
+data/raw/
+data/processed/
+*.csv
+*.parquet
+!results/*.csv
+
+# Environnement Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Modèles entraînés (lourds)
+*.pt
+*.pth
+checkpoints/
+
+# Fichiers système (macOS, clé USB)
+.DS_Store
+._*
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+
+# Éditeurs
+.vscode/
+.idea/
