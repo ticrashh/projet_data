@@ -23,11 +23,29 @@ moyennées). Plus c'est bas, mieux c'est.
 | PatchTST | 0,724 | 0,395 | 0,74 | 0,59 |
 
 PatchTST bat nettement le naïf (hypothèse 1) et fait jeu égal avec HAR, à environ 1 % près
-(hypothèse 2 : à confirmer par un test de Diebold-Mariano). Il fait un peu mieux que HAR en 2017,
+(hypothèse 2). Il fait un peu mieux que HAR en 2017,
 2021, 2022 et 2023, un peu moins bien en 2018-2020, 2024 et 2026, notamment pendant le krach Covid. Détail par régime dans
 `results/metrics.csv`, par année dans `notebooks/02_pipeline.ipynb`.
 
 ![Prévisions vs réalité](results/figures/03_forecasts.png)
+
+### Tests de Diebold-Mariano
+
+Test sur l'écart de perte journalier, variance HAC de Newey-West et correction de Harvey, Leybourne et
+Newbold (1997). Statistique < 0 : le premier modèle est meilleur.
+
+| Comparaison (toute la période) | MSE : stat (p) | QLIKE : stat (p) |
+| --- | --- | --- |
+| PatchTST vs HAR | +1,09 (0,28) | +1,64 (0,10) |
+| PatchTST vs naïf | −10,2 (< 0,001) | −9,9 (< 0,001) |
+| HAR vs naïf | −11,4 (< 0,001) | −10,6 (< 0,001) |
+
+Les deux modèles battent le naïf de façon très significative, mais **l'écart entre PatchTST et HAR
+n'est pas significatif** : ils font statistiquement jeu égal, quel que soit le nombre de retards du HAC.
+Par sous-période (régimes, années, terciles de volatilité ex ante), seuls quelques écarts
+PatchTST/HAR passent 5 % (PatchTST en 2017, HAR en 2018 et en volatilité ex ante moyenne), ce qui
+reste compatible avec le hasard vu le nombre de tests. Pendant le krach Covid (50 jours), rien n'est
+significatif, pas même face au naïf. Détail : `results/diebold_mariano.csv`.
 
 ## Installation
 
@@ -57,8 +75,9 @@ fourni par yfinance est égal à la clôture de la veille. La colonne `open_is_p
 ## Relancer l'expérience
 
 ```bash
-python run_all.py        # prévisions, métriques et figures dans results/ (~7 min sur CPU, surtout PatchTST)
-python -m pytest         # tests anti-fuite (aucune prévision ne voit le futur)
+python run_all.py          # prévisions, métriques, Diebold-Mariano et figures dans results/ (~7 min sur CPU)
+python run_all.py --reuse  # relit results/forecasts.csv et ne refait que l'évaluation (quelques secondes)
+python -m pytest           # tests anti-fuite et tests du Diebold-Mariano
 ```
 
 ## Arborescence
@@ -69,8 +88,8 @@ python -m pytest         # tests anti-fuite (aucune prévision ne voit le futur)
 │   ├── features.py      # Garman-Klass, Parkinson, log
 │   ├── splits.py        # walk-forward
 │   ├── models/          # naive.py, har.py, patchtst.py
-│   └── evaluate.py      # MSE, QLIKE (Diebold-Mariano à venir)
-├── tests/               # tests anti-fuite
+│   └── evaluate.py      # MSE, QLIKE, test de Diebold-Mariano
+├── tests/               # tests anti-fuite, tests du Diebold-Mariano
 ├── notebooks/           # 01 exploration, 02 pipeline de bout en bout
 ├── results/             # prévisions, tableaux, figures
 └── run_all.py           # relance toute l'expérience

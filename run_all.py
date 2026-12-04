@@ -1,4 +1,5 @@
 """Relance toute l'expérience : python run_all.py
+(python run_all.py --reuse : relit results/forecasts.csv et ne refait que l'évaluation)
 
 Étapes :
 1. Charge les cours nettoyés (data/download.py doit avoir été lancé une fois).
@@ -7,8 +8,11 @@
    la période suivante jour par jour (HAR : chaque mois ; PatchTST : chaque année,
    avec early stopping sur les 2 années précédant le test ; naïf : rien à estimer).
 4. Écrit les prévisions, les métriques et les figures dans results/.
+5. Tests de Diebold-Mariano (MSE et QLIKE) entre chaque paire de modèles, sur toute
+   la période, par régime, par année et par niveau de volatilité ex ante.
 """
 
+import sys
 from pathlib import Path
 
 import matplotlib
@@ -18,7 +22,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from src.evaluate import metrics_table
+from src.evaluate import dm_table, metrics_table
 from src.features import build_volatility, load_prices
 from src.models.har import HAR
 from src.models.naive import Naive
@@ -36,6 +40,9 @@ REGIMES = {
     "Krach Covid (20/02-30/04/2020)": ("2020-02-20", "2020-04-30"),
     "Année 2022": ("2022-01-01", "2022-12-31"),
 }
+# Paires testées par Diebold-Mariano : (a, b), stat < 0 <=> a meilleur que b
+DM_PAIRS = [("PatchTST", "HAR"), ("PatchTST", "Naïf"), ("HAR", "Naïf")]
+VOL_WINDOW = 22  # vol ex ante = moyenne de la variance sur les 22 jours précédents
 
 
 def run_model(model_cls, freq: str, var: pd.Series) -> pd.DataFrame:
@@ -51,37 +58,76 @@ def run_model(model_cls, freq: str, var: pd.Series) -> pd.DataFrame:
     return pd.concat(parts)
 
 
-def main() -> None:
+def main(reuse: bool = False) -> None:
     FIGURES.mkdir(parents=True, exist_ok=True)
     vol = build_volatility(load_prices("gspc"))
     var = vol["gk_var"]
 
-    fc = pd.DataFrame({"log_var": vol["log_gk_var"], "var": var}).loc[FIRST_TEST:]
-    names = []
-    for model_cls, freq in MODELS:
-        print(f"{model_cls.name} ...", flush=True)
-        out = run_model(model_cls, freq, var)
-        name = model_cls.name
-        fc[name], fc[f"{name}_var"] = out["log"], out["var"]
-        names.append(name)
-    fc = fc.dropna()
-    fc.to_csv(RESULTS / "forecasts.csv")
+    path = RESULTS / "forecasts.csv"
+    if reuse and path.exists():
+        fc = pd.read_csv(path, index_col="Date", parse_dates=True)
+        names = [m.name for m, _ in MODELS]
+    else:
+        fc = pd.DataFrame({"log_var": vol["log_gk_var"], "var": var}).loc[FIRST_TEST:]
+        names = []
+        for model_cls, freq in MODELS:
+            print(f"{model_cls.name} ...", flush=True)
+            out = run_model(model_cls, freq, var)
+            name = model_cls.name
+            fc[name], fc[f"{name}_var"] = out["log"], out["var"]
+            names.append(name)
+        fc = fc.dropna()
+        fc.index.name = "Date"
+        fc.to_csv(path)
 
     # Tableau global et par régime
-    tables = {"Toute la période de test": metrics_table(fc, names)}
-    crisis = pd.Series(False, index=fc.index)
-    for label, (a, b) in REGIMES.items():
-        tables[label] = metrics_table(fc.loc[a:b], names)
-        crisis |= (fc.index >= a) & (fc.index <= b)
-    tables["Hors crises"] = metrics_table(fc[~crisis], names)
-    metrics = pd.concat(tables, names=["Période", "Modèle"])
+    masks = regime_masks(fc.index)
+    metrics = pd.concat({k: metrics_table(fc[m], names) for k, m in masks.items()},
+                        names=["Période", "Modèle"])
     metrics.to_csv(RESULTS / "metrics.csv")
 
     print(f"Période de test : {fc.index.min().date()} -> {fc.index.max().date()} ({len(fc)} jours)\n")
     with pd.option_context("display.float_format", "{:.4f}".format, "display.width", 200, "display.max_columns", 20):
         print(metrics)
 
+    dm = diebold_mariano(fc, var)
+    dm.to_csv(RESULTS / "diebold_mariano.csv")
+    print("\nDiebold-Mariano (HLN, HAC Newey-West) : stat < 0 <=> le 1er modèle est meilleur")
+    with pd.option_context("display.float_format", "{:.4f}".format, "display.width", 200,
+                           "display.max_columns", 20, "display.max_rows", 200):
+        print(dm.drop(columns=["p_a_better", "lags"]))
+
     plot_forecasts(fc, names)
+
+
+def regime_masks(index: pd.DatetimeIndex) -> dict[str, np.ndarray]:
+    """Période entière, régimes de crise (REGIMES) et reste (« Hors crises »)."""
+    masks = {"Toute la période de test": np.ones(len(index), dtype=bool)}
+    crisis = np.zeros(len(index), dtype=bool)
+    for label, (a, b) in REGIMES.items():
+        masks[label] = (index >= a) & (index <= b)
+        crisis |= masks[label]
+    masks["Hors crises"] = ~crisis
+    return masks
+
+
+def vol_regime(var: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
+    """Niveau de volatilité ex ante (connu la veille) : terciles, sur la période de test,
+    de la variance moyenne des VOL_WINDOW jours précédant la date prédite."""
+    past = var.rolling(VOL_WINDOW).mean().shift(1).reindex(index)
+    return pd.qcut(past, 3, labels=["Vol. ex ante basse", "Vol. ex ante moyenne", "Vol. ex ante haute"])
+
+
+def diebold_mariano(fc: pd.DataFrame, var: pd.Series) -> pd.DataFrame:
+    """Tests de DM par période : globale, régimes, années, terciles de vol ex ante."""
+    groups = dict(regime_masks(fc.index))
+    for year in sorted(set(fc.index.year)):
+        groups[f"Année {year}"] = fc.index.year == year
+    regime = vol_regime(var, fc.index)
+    for level in regime.cat.categories:
+        groups[level] = (regime == level).to_numpy()
+    return pd.concat({k: dm_table(fc[m], DM_PAIRS) for k, m in groups.items()},
+                     names=["Période"])
 
 
 def plot_forecasts(fc: pd.DataFrame, names: list[str]) -> None:
@@ -113,4 +159,4 @@ def plot_forecasts(fc: pd.DataFrame, names: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(reuse="--reuse" in sys.argv)
