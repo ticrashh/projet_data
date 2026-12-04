@@ -35,13 +35,22 @@ def test_folds_are_chronological(var):
     assert sum(len(t) for t in tests) == (var.index >= "2017-01-01").sum()
 
 
-def tiny_patchtst():
+def tiny_patchtst(**kw):
     """PatchTST minuscule : le test vérifie la causalité, pas la qualité."""
     return PatchTST(PatchTSTConfig(lookback=32, patch_len=8, stride=4, d_model=16, n_heads=2,
-                                   n_layers=1, d_ff=32, max_epochs=2, n_seeds=1))
+                                   n_layers=1, d_ff=32, max_epochs=2, n_seeds=1, **kw))
 
 
-@pytest.mark.parametrize("make_model", [Naive, HAR, tiny_patchtst], ids=["naif", "har", "patchtst"])
+PATCHTST_VARIANTS = {
+    "patchtst": {},
+    "patchtst_refit": {"refit": True},
+    "patchtst_global": {"refit": True, "norm": "global"},
+    "patchtst_revin_stats": {"refit": True, "norm": "revin+stats"},
+}
+MODELS = [Naive, HAR] + [lambda kw=kw: tiny_patchtst(**kw) for kw in PATCHTST_VARIANTS.values()]
+
+
+@pytest.mark.parametrize("make_model", MODELS, ids=["naif", "har", *PATCHTST_VARIANTS])
 def test_forecast_ignores_target_day_and_future(make_model, var):
     """Modifier la valeur du jour d et après ne doit pas changer la prévision du jour d."""
     d = pd.Timestamp("2020-03-16")
@@ -68,3 +77,22 @@ def test_patchtst_windows_use_only_past(var):
     d = var.index[200]
     expected = np.log(var.iloc[190:200]).to_numpy()  # les 10 jours avant d, du plus ancien au plus récent
     np.testing.assert_allclose(X.loc[d].to_numpy(), expected)
+
+
+@pytest.mark.parametrize("norm", ["global", "revin+stats"])
+def test_global_stats_come_from_fit_data_only(norm, var):
+    """Les statistiques globales sont figées au fit, sur les seules données d'entraînement."""
+    fit = var[var.index < "2015-01-01"]
+    model = tiny_patchtst(refit=True, norm=norm).fit(fit)
+    log_fit = np.log(fit)
+    for net in model.nets:
+        # réentraînement sur train + val : stats sur toutes les cibles disponibles du fit
+        assert float(net.mu) == pytest.approx(log_fit.iloc[32:].mean(), rel=1e-4)
+        assert float(net.sd) == pytest.approx(log_fit.iloc[32:].std(), rel=1e-3)
+
+
+def test_refit_uses_train_and_val(var):
+    """En mode refit, les réseaux finaux voient aussi la période de validation."""
+    model = tiny_patchtst(refit=True).fit(var[var.index < "2015-01-01"], val_start=pd.Timestamp("2013-01-01"))
+    assert 1 <= model.n_epochs <= 2
+    assert all(len(h["refit_train"]) == model.n_epochs for h in model.history)

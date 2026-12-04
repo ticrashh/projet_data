@@ -1,5 +1,6 @@
 """Relance toute l'expérience : python run_all.py
-(python run_all.py --reuse : relit results/forecasts.csv et ne refait que l'évaluation)
+(python run_all.py --reuse : relit results/forecasts.csv, ne calcule que les modèles
+qui y manquent, puis refait l'évaluation)
 
 Étapes :
 1. Charge les cours nettoyés (data/download.py doit avoir été lancé une fois).
@@ -36,12 +37,26 @@ FIGURES = RESULTS / "figures"
 FIRST_TEST = "2017-01-01"
 # (modèle, fréquence de réestimation)
 MODELS = [(Naive, "YS"), (HAR, "MS"), (PatchTST, "YS")]
+# Variantes de PatchTST pour une comparaison équitable avec HAR :
+# - refit : réentraîné sur train + val (tout le passé) avec le nombre d'époques trouvé
+#   par early stopping, au lieu de s'arrêter 2 ans avant le test ;
+# - norm globale / RevIN+stats : conservent le niveau de volatilité que RevIN efface.
+VARIANTS = [
+    (PatchTST.variant("PatchTST refit", refit=True), "YS"),
+    (PatchTST.variant("PatchTST refit norm. globale", refit=True, norm="global"), "YS"),
+    (PatchTST.variant("PatchTST refit RevIN+stats", refit=True, norm="revin+stats"), "YS"),
+]
+ALL_MODELS = MODELS + VARIANTS
 REGIMES = {
     "Krach Covid (20/02-30/04/2020)": ("2020-02-20", "2020-04-30"),
     "Année 2022": ("2022-01-01", "2022-12-31"),
 }
 # Paires testées par Diebold-Mariano : (a, b), stat < 0 <=> a meilleur que b
 DM_PAIRS = [("PatchTST", "HAR"), ("PatchTST", "Naïf"), ("HAR", "Naïf")]
+# Chaque variante contre HAR et contre le PatchTST d'origine ; les variantes « niveau »
+# aussi contre « PatchTST refit », pour isoler l'effet de la normalisation.
+DM_PAIRS_VARIANTS = [(m.name, ref) for m, _ in VARIANTS for ref in ("HAR", "PatchTST")] + \
+    [(m.name, VARIANTS[0][0].name) for m, _ in VARIANTS[1:]]
 VOL_WINDOW = 22  # vol ex ante = moyenne de la variance sur les 22 jours précédents
 
 
@@ -64,18 +79,17 @@ def main(reuse: bool = False) -> None:
     var = vol["gk_var"]
 
     path = RESULTS / "forecasts.csv"
+    names = [m.name for m, _ in ALL_MODELS]
     if reuse and path.exists():
         fc = pd.read_csv(path, index_col="Date", parse_dates=True)
-        names = [m.name for m, _ in MODELS]
     else:
         fc = pd.DataFrame({"log_var": vol["log_gk_var"], "var": var}).loc[FIRST_TEST:]
-        names = []
-        for model_cls, freq in MODELS:
-            print(f"{model_cls.name} ...", flush=True)
-            out = run_model(model_cls, freq, var)
-            name = model_cls.name
-            fc[name], fc[f"{name}_var"] = out["log"], out["var"]
-            names.append(name)
+    todo = [(m, f) for m, f in ALL_MODELS if m.name not in fc.columns]
+    for model_cls, freq in todo:
+        print(f"{model_cls.name} ...", flush=True)
+        out = run_model(model_cls, freq, var)
+        fc[model_cls.name], fc[f"{model_cls.name}_var"] = out["log"], out["var"]
+    if todo:
         fc = fc.dropna()
         fc.index.name = "Date"
         fc.to_csv(path)
@@ -126,7 +140,8 @@ def diebold_mariano(fc: pd.DataFrame, var: pd.Series) -> pd.DataFrame:
     regime = vol_regime(var, fc.index)
     for level in regime.cat.categories:
         groups[level] = (regime == level).to_numpy()
-    return pd.concat({k: dm_table(fc[m], DM_PAIRS) for k, m in groups.items()},
+    pairs = DM_PAIRS + [p for p in DM_PAIRS_VARIANTS if p[0] in fc.columns]
+    return pd.concat({k: dm_table(fc[m], pairs) for k, m in groups.items()},
                      names=["Période"])
 
 
@@ -137,7 +152,7 @@ def plot_forecasts(fc: pd.DataFrame, names: list[str]) -> None:
     fig, axes = plt.subplots(2, 1, figsize=(11, 7))
     ax = axes[0]
     ax.plot(fc.index, ann(fc["var"]), color="#b03a2e", lw=0.4, alpha=0.5, label="Réalisée (Garman-Klass)")
-    for n in [n for n in names if n != "Naïf"]:
+    for n in [n for n in names if n in ("HAR", "PatchTST")]:
         ax.plot(fc.index, ann(fc[f"{n}_var"]), color=colors.get(n), lw=0.7, alpha=0.9, label=f"Prévision {n}")
     ax.set_title("Volatilité du S&P 500 : prévisions vs réalité (hors échantillon)")
     ax.set_ylabel("Vol. annualisée (%)")
@@ -147,7 +162,8 @@ def plot_forecasts(fc: pd.DataFrame, names: list[str]) -> None:
     ax = axes[1]
     ax.plot(z.index, ann(z["var"]), color="#b03a2e", lw=1.2, label="Réalisée")
     for n in names:
-        ax.plot(z.index, ann(z[f"{n}_var"]), color=colors.get(n), lw=1, label=n)
+        if n in colors:
+            ax.plot(z.index, ann(z[f"{n}_var"]), color=colors.get(n), lw=1, label=n)
     ax.set_title("Zoom sur le krach Covid de 2020")
     ax.set_ylabel("Vol. annualisée (%)")
     ax.legend(loc="upper right")

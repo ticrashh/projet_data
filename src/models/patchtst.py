@@ -16,6 +16,16 @@ Architecture (la même que dans l'article, en version univariée et réduite) :
   code officiel, on répète la dernière valeur S fois à la fin (padding) pour ajouter un patch.
 - Early stopping sur la période de validation du fold (val_start -> test_start).
 - Plusieurs graines entraînées et moyennées (n_seeds) pour réduire la variance du deep learning.
+
+Variantes (champs de PatchTSTConfig) :
+- refit=True : après l'early stopping, chaque graine est réentraînée de zéro sur
+  train + validation pendant le nombre d'époques retenu (médiane des graines). Le modèle
+  voit alors tout le passé, comme HAR, au lieu de s'arrêter 2 ans avant le test.
+- norm="global" : pas de RevIN ; la fenêtre est centrée-réduite avec la moyenne et
+  l'écart-type du log de la variance sur les données d'entraînement (figés au fit).
+  Le réseau voit le niveau absolu de la volatilité.
+- norm="revin+stats" : RevIN, mais la moyenne et l'écart-type de la fenêtre (exprimés
+  avec les statistiques globales d'entraînement) sont réinjectés dans la tête linéaire.
 """
 
 from dataclasses import asdict, dataclass
@@ -44,6 +54,8 @@ class PatchTSTConfig:
     patience: int = 8        # early stopping
     n_seeds: int = 5         # modèles moyennés
     seed: int = 42
+    norm: str = "revin"      # "revin" | "global" | "revin+stats"
+    refit: bool = False      # réentraîner sur train + val avec le nombre d'époques trouvé
 
     @property
     def n_patches(self) -> int:
@@ -86,8 +98,16 @@ class PatchEmbedding(nn.Module):
 
 
 class PatchTSTNet(nn.Module):
-    def __init__(self, cfg: PatchTSTConfig, horizon: int = 1):
+    """mu, sd : moyenne et écart-type du log de la variance sur l'entraînement
+    (utilisés par norm="global" et "revin+stats", ignorés par "revin")."""
+
+    def __init__(self, cfg: PatchTSTConfig, horizon: int = 1, mu: float = 0.0, sd: float = 1.0):
         super().__init__()
+        if cfg.norm not in ("revin", "global", "revin+stats"):
+            raise ValueError(f"norm inconnue : {cfg.norm}")
+        self.norm = cfg.norm
+        self.register_buffer("mu", torch.tensor(float(mu)))
+        self.register_buffer("sd", torch.tensor(float(sd)))
         self.revin = RevIN()
         self.embed = PatchEmbedding(cfg)
         layer = nn.TransformerEncoderLayer(
@@ -95,16 +115,20 @@ class PatchTSTNet(nn.Module):
             dropout=cfg.dropout, activation="gelu", batch_first=True, norm_first=True,
         )
         self.encoder = nn.TransformerEncoder(layer, num_layers=cfg.n_layers, enable_nested_tensor=False)
-        self.head = nn.Sequential(
-            nn.Flatten(start_dim=1),
-            nn.Dropout(cfg.head_dropout),
-            nn.Linear(cfg.n_patches * cfg.d_model, horizon),
-        )
+        n_extra = 2 if cfg.norm == "revin+stats" else 0
+        self.head_drop = nn.Sequential(nn.Flatten(start_dim=1), nn.Dropout(cfg.head_dropout))
+        self.head_out = nn.Linear(cfg.n_patches * cfg.d_model + n_extra, horizon)
 
     def forward(self, x):  # (B, L) -> (B, H)
+        if self.norm == "global":
+            z = self.encoder(self.embed((x - self.mu) / self.sd))
+            return self.head_out(self.head_drop(z)) * self.sd + self.mu
         z = self.revin.normalize(x)
-        z = self.encoder(self.embed(z))
-        return self.revin.denormalize(self.head(z))
+        h = self.head_drop(self.encoder(self.embed(z)))
+        if self.norm == "revin+stats":  # niveau et dispersion de la fenêtre, échelle globale
+            stats = torch.cat([(self.revin.mean - self.mu) / self.sd, self.revin.std / self.sd], dim=1)
+            h = torch.cat([h, stats], dim=1)
+        return self.revin.denormalize(self.head_out(h))
 
 
 # --------------------------------------------------------------------------- données
@@ -155,25 +179,43 @@ class PatchTST:
         Xva, yva, _ = _tensors(X[is_val], y[is_val])
 
         torch.set_num_threads(max(1, torch.get_num_threads()))
+        # Statistiques globales (norm="global" / "revin+stats") : sur les cibles d'entraînement
+        # de la phase d'early stopping, puis sur train + val lors du réentraînement.
+        stats_es = (float(ytr.mean()), float(ytr.std()))
         self.nets, self.history = [], []
         val_preds = []
         for k in range(cfg.n_seeds):
-            net, hist = self._train_one(Xtr, ytr, Xva, yva, seed=cfg.seed + k)
+            net, hist = self._train_one(Xtr, ytr, Xva, yva, seed=cfg.seed + k, stats=stats_es)
             self.nets.append(net)
             self.history.append(hist)
             with torch.no_grad():
                 val_preds.append(net(Xva))
         # Correction log-normale (comme HAR) : 0.5 * variance des résidus de validation,
         # plus honnête que les résidus d'entraînement d'un réseau qui peut surapprendre.
+        # En mode refit, on garde cette estimation (les réseaux réentraînés n'ont plus de
+        # données hors échantillon avant le test).
         resid = (yva - torch.stack(val_preds).mean(0)).squeeze(1).numpy()
         self.bias_correction = 0.5 * float(np.var(resid))
+
+        if cfg.refit:
+            self.n_epochs = max(1, int(round(np.median([h["best_epoch"] for h in self.history]))))
+            Xall, yall = torch.cat([Xtr, Xva]), torch.cat([ytr, yva])
+            stats_all = (float(yall.mean()), float(yall.std()))
+            self.nets = []
+            for k in range(cfg.n_seeds):
+                net, hist = self._train_one(Xall, yall, None, None, seed=cfg.seed + k,
+                                            stats=stats_all, n_epochs=self.n_epochs)
+                self.nets.append(net)
+                self.history[k]["refit_train"] = hist["train"]
         return self
 
-    def _train_one(self, Xtr, ytr, Xva, yva, seed: int):
+    def _train_one(self, Xtr, ytr, Xva, yva, seed: int, stats=(0.0, 1.0), n_epochs: int | None = None):
+        """Early stopping sur (Xva, yva) ; si n_epochs est donné, entraînement à durée fixe
+        sans validation (réentraînement sur train + val)."""
         cfg = self.cfg
         torch.manual_seed(seed)
         np.random.seed(seed)
-        net = PatchTSTNet(cfg)
+        net = PatchTSTNet(cfg, mu=stats[0], sd=stats[1])
         opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.max_epochs, eta_min=1e-5)
         loss_fn = nn.MSELoss()
@@ -181,7 +223,7 @@ class PatchTST:
 
         best, best_state, wait = np.inf, None, 0
         hist = {"train": [], "val": []}
-        for epoch in range(cfg.max_epochs):
+        for epoch in range(n_epochs or cfg.max_epochs):
             net.train()
             perm = torch.randperm(len(Xtr), generator=gen)
             tot = 0.0
@@ -194,10 +236,12 @@ class PatchTST:
                 opt.step()
                 tot += loss.item() * len(idx)
             sched.step()
+            hist["train"].append(tot / len(Xtr))
+            if n_epochs is not None:
+                continue
             net.eval()
             with torch.no_grad():
                 val = loss_fn(net(Xva), yva).item()
-            hist["train"].append(tot / len(Xtr))
             hist["val"].append(val)
             if val < best - 1e-5:
                 best, wait = val, 0
@@ -206,6 +250,11 @@ class PatchTST:
                 wait += 1
                 if wait >= cfg.patience:
                     break
+        if n_epochs is not None:
+            net.eval()
+            if self.verbose:
+                print(f"  graine {seed} : réentraînée sur train + val, {n_epochs} époques")
+            return net, hist
         net.load_state_dict(best_state)
         net.eval()
         hist["best_epoch"] = int(np.argmin(hist["val"])) + 1
@@ -223,3 +272,11 @@ class PatchTST:
 
     def config_dict(self) -> dict:
         return asdict(self.cfg)
+
+    @classmethod
+    def variant(cls, name: str, **cfg_kwargs) -> type:
+        """Sous-classe nommée avec une configuration modifiée, utilisable comme les
+        autres modèles du walk-forward : V = PatchTST.variant("X", refit=True); V().fit(...)."""
+        def __init__(self, cfg: PatchTSTConfig | None = None, verbose: bool = False):
+            cls.__init__(self, cfg or PatchTSTConfig(**cfg_kwargs), verbose)
+        return type(f"PatchTST_{name}", (cls,), {"name": name, "__init__": __init__})
