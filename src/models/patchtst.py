@@ -1,0 +1,225 @@
+"""PatchTST (Nie et al., 2023) adapté à la prévision de volatilité à 1 jour.
+
+Entrée : les L derniers jours connus du log de la variance de Garman-Klass (jours < t).
+Sortie : le log de la variance du jour t.
+
+Architecture (la même que dans l'article, en version univariée et réduite) :
+
+    fenêtre (L,) --RevIN--> patchs (N, P) --Linear--> tokens (N, d) + position
+                 --> encodeur Transformer (couches empilées)
+                 --> aplatissement (N * d) --Linear--> 1 valeur --RevIN inverse--> log variance
+
+- RevIN : chaque fenêtre est centrée-réduite avec SES PROPRES moyenne et écart-type,
+  puis la sortie est remise à l'échelle. Aucune statistique ne vient du futur, et le modèle
+  apprend la dynamique relative plutôt que le niveau absolu de la volatilité.
+- Patchs : découpe de la fenêtre en segments de longueur P avec un pas S. Comme dans le
+  code officiel, on répète la dernière valeur S fois à la fin (padding) pour ajouter un patch.
+- Early stopping sur la période de validation du fold (val_start -> test_start).
+- Plusieurs graines entraînées et moyennées (n_seeds) pour réduire la variance du deep learning.
+"""
+
+from dataclasses import asdict, dataclass
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+
+
+@dataclass
+class PatchTSTConfig:
+    lookback: int = 96       # L : jours d'historique en entrée
+    patch_len: int = 16      # P
+    stride: int = 8          # S
+    d_model: int = 64
+    n_heads: int = 4
+    n_layers: int = 2
+    d_ff: int = 128
+    dropout: float = 0.2
+    head_dropout: float = 0.1
+    lr: float = 1e-3
+    weight_decay: float = 1e-4
+    batch_size: int = 128
+    max_epochs: int = 60
+    patience: int = 8        # early stopping
+    n_seeds: int = 5         # modèles moyennés
+    seed: int = 42
+
+    @property
+    def n_patches(self) -> int:
+        return (self.lookback - self.patch_len) // self.stride + 2  # +1 grâce au padding
+
+
+# --------------------------------------------------------------------------- réseau
+
+class RevIN(nn.Module):
+    """Normalisation par instance réversible (Kim et al., 2022), avec affine apprise."""
+
+    def __init__(self, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.gamma = nn.Parameter(torch.ones(1))
+        self.beta = nn.Parameter(torch.zeros(1))
+
+    def normalize(self, x):  # x : (B, L)
+        self.mean = x.mean(dim=1, keepdim=True).detach()
+        self.std = torch.sqrt(x.var(dim=1, keepdim=True, unbiased=False) + self.eps).detach()
+        return (x - self.mean) / self.std * self.gamma + self.beta
+
+    def denormalize(self, y):  # y : (B, H)
+        return (y - self.beta) / (self.gamma + self.eps) * self.std + self.mean
+
+
+class PatchEmbedding(nn.Module):
+    def __init__(self, cfg: PatchTSTConfig):
+        super().__init__()
+        self.P, self.S = cfg.patch_len, cfg.stride
+        self.pad = nn.ReplicationPad1d((0, cfg.stride))
+        self.proj = nn.Linear(cfg.patch_len, cfg.d_model)
+        self.pos = nn.Parameter(torch.randn(cfg.n_patches, cfg.d_model) * 0.02)
+        self.drop = nn.Dropout(cfg.dropout)
+
+    def forward(self, x):  # (B, L) -> (B, N, d)
+        x = self.pad(x.unsqueeze(1)).squeeze(1)
+        patches = x.unfold(dimension=1, size=self.P, step=self.S)  # (B, N, P)
+        return self.drop(self.proj(patches) + self.pos)
+
+
+class PatchTSTNet(nn.Module):
+    def __init__(self, cfg: PatchTSTConfig, horizon: int = 1):
+        super().__init__()
+        self.revin = RevIN()
+        self.embed = PatchEmbedding(cfg)
+        layer = nn.TransformerEncoderLayer(
+            d_model=cfg.d_model, nhead=cfg.n_heads, dim_feedforward=cfg.d_ff,
+            dropout=cfg.dropout, activation="gelu", batch_first=True, norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(layer, num_layers=cfg.n_layers, enable_nested_tensor=False)
+        self.head = nn.Sequential(
+            nn.Flatten(start_dim=1),
+            nn.Dropout(cfg.head_dropout),
+            nn.Linear(cfg.n_patches * cfg.d_model, horizon),
+        )
+
+    def forward(self, x):  # (B, L) -> (B, H)
+        z = self.revin.normalize(x)
+        z = self.encoder(self.embed(z))
+        return self.revin.denormalize(self.head(z))
+
+
+# --------------------------------------------------------------------------- données
+
+def make_windows(log_var: pd.Series, lookback: int) -> pd.DataFrame:
+    """Fenêtres d'entrée indexées par la date cible t : colonnes = log var de t-L à t-1.
+
+    La ligne t ne contient QUE des jours strictement antérieurs à t.
+    """
+    cols = {f"lag_{k}": log_var.shift(k) for k in range(lookback, 0, -1)}
+    return pd.DataFrame(cols, index=log_var.index)
+
+
+def _tensors(X: pd.DataFrame, y: pd.Series | None = None):
+    ok = X.notna().all(axis=1)
+    if y is not None:
+        ok &= y.notna()
+    Xt = torch.tensor(X[ok].to_numpy(), dtype=torch.float32)
+    yt = None if y is None else torch.tensor(y[ok].to_numpy(), dtype=torch.float32).unsqueeze(1)
+    return Xt, yt, X.index[ok]
+
+
+# --------------------------------------------------------------------------- modèle
+
+class PatchTST:
+    """Interface identique aux baselines : fit(var) puis predict(var) -> log variance."""
+
+    name = "PatchTST"
+
+    def __init__(self, cfg: PatchTSTConfig | None = None, verbose: bool = False):
+        self.cfg = cfg or PatchTSTConfig()
+        self.verbose = verbose
+        self.nets: list[PatchTSTNet] = []
+        self.bias_correction = 0.0
+        self.history: list[dict] = []  # courbes d'apprentissage, une par graine
+
+    def fit(self, var: pd.Series, val_start: pd.Timestamp | None = None) -> "PatchTST":
+        """var : variance jusqu'au début du test. Les dates cibles >= val_start servent à
+        l'early stopping ; si val_start est absent, les 2 dernières années.
+        """
+        cfg = self.cfg
+        log_var = np.log(var)
+        X, y = make_windows(log_var, cfg.lookback), log_var
+        if val_start is None:
+            val_start = var.index.max() - pd.DateOffset(years=2)
+        is_val = X.index >= val_start
+        Xtr, ytr, _ = _tensors(X[~is_val], y[~is_val])
+        Xva, yva, _ = _tensors(X[is_val], y[is_val])
+
+        torch.set_num_threads(max(1, torch.get_num_threads()))
+        self.nets, self.history = [], []
+        val_preds = []
+        for k in range(cfg.n_seeds):
+            net, hist = self._train_one(Xtr, ytr, Xva, yva, seed=cfg.seed + k)
+            self.nets.append(net)
+            self.history.append(hist)
+            with torch.no_grad():
+                val_preds.append(net(Xva))
+        # Correction log-normale (comme HAR) : 0.5 * variance des résidus de validation,
+        # plus honnête que les résidus d'entraînement d'un réseau qui peut surapprendre.
+        resid = (yva - torch.stack(val_preds).mean(0)).squeeze(1).numpy()
+        self.bias_correction = 0.5 * float(np.var(resid))
+        return self
+
+    def _train_one(self, Xtr, ytr, Xva, yva, seed: int):
+        cfg = self.cfg
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        net = PatchTSTNet(cfg)
+        opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.max_epochs, eta_min=1e-5)
+        loss_fn = nn.MSELoss()
+        gen = torch.Generator().manual_seed(seed)
+
+        best, best_state, wait = np.inf, None, 0
+        hist = {"train": [], "val": []}
+        for epoch in range(cfg.max_epochs):
+            net.train()
+            perm = torch.randperm(len(Xtr), generator=gen)
+            tot = 0.0
+            for i in range(0, len(Xtr), cfg.batch_size):
+                idx = perm[i:i + cfg.batch_size]
+                opt.zero_grad()
+                loss = loss_fn(net(Xtr[idx]), ytr[idx])
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                opt.step()
+                tot += loss.item() * len(idx)
+            sched.step()
+            net.eval()
+            with torch.no_grad():
+                val = loss_fn(net(Xva), yva).item()
+            hist["train"].append(tot / len(Xtr))
+            hist["val"].append(val)
+            if val < best - 1e-5:
+                best, wait = val, 0
+                best_state = {k: v.clone() for k, v in net.state_dict().items()}
+            else:
+                wait += 1
+                if wait >= cfg.patience:
+                    break
+        net.load_state_dict(best_state)
+        net.eval()
+        hist["best_epoch"] = int(np.argmin(hist["val"])) + 1
+        if self.verbose:
+            print(f"  graine {seed} : {epoch + 1} époques, meilleure {hist['best_epoch']}, val MSE {best:.4f}")
+        return net, hist
+
+    def predict(self, var: pd.Series) -> pd.Series:
+        """Prévision du log de la variance, indexée par la date cible."""
+        X = make_windows(np.log(var), self.cfg.lookback)
+        Xt, _, idx = _tensors(X)
+        with torch.no_grad():
+            pred = torch.stack([net(Xt) for net in self.nets]).mean(0).squeeze(1).numpy()
+        return pd.Series(pred, index=idx).reindex(var.index)
+
+    def config_dict(self) -> dict:
+        return asdict(self.cfg)

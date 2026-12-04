@@ -9,7 +9,7 @@ class Naive:
     # Pas de correction : la prévision de variance est la variance de la veille.
     bias_correction = 0.0
 
-    def fit(self, var: pd.Series) -> "Naive":
+    def fit(self, var: pd.Series, val_start=None) -> "Naive":
         return self  # rien à estimer
 
     def predict(self, var: pd.Series) -> pd.Series:

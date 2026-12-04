@@ -4,9 +4,10 @@ pandas==3.1.2
 numpy==2.4.6
 # Modèles
 statsmodels==0.15.0   # HAR
+torch==2.15.0         # PatchTST
 # Figures, notebooks, tests
 matplotlib==3.11.2
 jupyter==1.1.1
 ipykernel==7.4.0
 pytest==9.2.0
-# À ajouter plus tard : torch (PatchTST), arch (GARCH, extension)
+# À ajouter plus tard : arch (GARCH, extension)

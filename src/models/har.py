@@ -29,7 +29,7 @@ class HAR:
         self.params = None
         self.bias_correction = 0.0
 
-    def fit(self, var: pd.Series) -> "HAR":
+    def fit(self, var: pd.Series, val_start=None) -> "HAR":
         X = har_features(var)
         y = np.log(var)
         ok = X.notna().all(axis=1) & y.notna()

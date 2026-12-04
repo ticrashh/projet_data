@@ -1,0 +1,2 @@
+date,run,lookback,patch_len,stride,d_model,n_heads,n_layers,d_ff,dropout,head_dropout,lr,weight_decay,batch_size,max_epochs,patience,n_seeds,seed,Naïf MSE,Naïf QLIKE,HAR MSE,HAR QLIKE,PatchTST MSE,PatchTST QLIKE
+2026-12-04 14:08,"PatchTST défaut, 1 jour",96,16,8,64,4,2,128,0.2,0.1,0.001,0.0001,128,60,8,5,42,0.976060974591883,0.6722843380282857,0.7158721144891712,0.3862532718522702,0.7244307141889805,0.3947964325615157
