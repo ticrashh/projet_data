@@ -45,6 +45,10 @@ VARIANTS = [
     (PatchTST.variant("PatchTST refit", refit=True), "YS"),
     (PatchTST.variant("PatchTST refit norm. globale", refit=True, norm="global"), "YS"),
     (PatchTST.variant("PatchTST refit RevIN+stats", refit=True, norm="revin+stats"), "YS"),
+    # Réentraînement plus fréquent, plus proche de HAR (réestimé chaque mois) :
+    # ~1 h en trimestriel, ~3 h en mensuel sur CPU M2.
+    (PatchTST.variant("PatchTST refit trimestriel", refit=True), "QS"),
+    (PatchTST.variant("PatchTST refit mensuel", refit=True), "MS"),
 ]
 ALL_MODELS = MODELS + VARIANTS
 REGIMES = {
@@ -53,24 +57,44 @@ REGIMES = {
 }
 # Paires testées par Diebold-Mariano : (a, b), stat < 0 <=> a meilleur que b
 DM_PAIRS = [("PatchTST", "HAR"), ("PatchTST", "Naïf"), ("HAR", "Naïf")]
-# Chaque variante contre HAR et contre le PatchTST d'origine ; les variantes « niveau »
-# aussi contre « PatchTST refit », pour isoler l'effet de la normalisation.
+# Chaque variante contre HAR et contre le PatchTST d'origine ; les autres variantes
+# aussi contre « PatchTST refit » (annuel), pour isoler l'effet de chaque changement.
 DM_PAIRS_VARIANTS = [(m.name, ref) for m, _ in VARIANTS for ref in ("HAR", "PatchTST")] + \
     [(m.name, VARIANTS[0][0].name) for m, _ in VARIANTS[1:]]
 VOL_WINDOW = 22  # vol ex ante = moyenne de la variance sur les 22 jours précédents
 
 
-def run_model(model_cls, freq: str, var: pd.Series) -> pd.DataFrame:
-    """Prévisions hors échantillon (log et variance) d'un modèle, en walk-forward."""
-    parts = []
+def run_model(model_cls, freq: str, var: pd.Series, checkpoint: bool = True) -> pd.DataFrame:
+    """Prévisions hors échantillon (log et variance) d'un modèle, en walk-forward.
+
+    Reprise après interruption : les prévisions déjà faites sont enregistrées dans
+    results/checkpoints/<modèle>.csv à la fin de chaque année de test. On peut donc
+    arrêter le calcul (Ctrl+C) et le relancer : il repart de l'année interrompue.
+    """
+    ckpt = RESULTS / "checkpoints" / f"{model_cls.name}_{freq}.csv"
+    done = pd.read_csv(ckpt, index_col=0, parse_dates=True) if checkpoint and ckpt.exists() else None
+    parts = [] if done is None else [done]
+    if done is not None:
+        print(f"  reprise après le {done.index.max().date()}", flush=True)
     for fold in walk_forward(var.index, first_test=FIRST_TEST, freq=freq):
+        if done is not None and fold.test_start <= done.index.max():
+            continue
+        if freq != "YS" and fold.test_start.month == 1 and model_cls is not HAR:
+            print(f"  {pd.Timestamp.now():%H:%M}  {fold.test_start.year}", flush=True)
         model = model_cls().fit(var[fold.fit_mask(var.index)], val_start=fold.val_start)
         log_fc = model.predict(var)[fold.test_mask(var.index)]
         parts.append(pd.DataFrame({
             "log": log_fc,
             "var": np.exp(log_fc + model.bias_correction),
         }))
-    return pd.concat(parts)
+        is_year_end = fold.test_end.month == 1 or fold.test_end > var.index.max()
+        if checkpoint and is_year_end:
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            pd.concat(parts).to_csv(ckpt)
+    out = pd.concat(parts)
+    if checkpoint and ckpt.exists():
+        ckpt.unlink()  # modèle terminé : ses prévisions sont dans forecasts.csv
+    return out
 
 
 def main(reuse: bool = False) -> None:
@@ -89,10 +113,9 @@ def main(reuse: bool = False) -> None:
         print(f"{model_cls.name} ...", flush=True)
         out = run_model(model_cls, freq, var)
         fc[model_cls.name], fc[f"{model_cls.name}_var"] = out["log"], out["var"]
-    if todo:
         fc = fc.dropna()
         fc.index.name = "Date"
-        fc.to_csv(path)
+        fc.to_csv(path)  # après chaque modèle : un calcul long interrompu n'est pas perdu
 
     # Tableau global et par régime
     masks = regime_masks(fc.index)
