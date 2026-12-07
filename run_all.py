@@ -29,6 +29,7 @@ from src.models.garch import GARCH, GARCHRaw
 from src.models.har import HAR
 from src.models.naive import Naive
 from src.models.patchtst import PatchTST
+from src.models.patchtst_multi import DEFAULT_ASSETS, PatchTSTPretrained
 from src.splits import walk_forward
 
 ROOT = Path(__file__).resolve().parent
@@ -53,7 +54,18 @@ VARIANTS = [
 ]
 # Extension 2 du cahier des charges : GARCH(1,1) sur les rendements, réestimé chaque mois.
 EXTENSIONS = [(GARCH, "MS"), (GARCHRaw, "MS")]
-ALL_MODELS = MODELS + VARIANTS + EXTENSIONS
+# Pré-entraînement (src/models/patchtst_multi.py), plan 2 x 2 + zéro-shot, tous en « refit » annuel :
+#   données   : S&P seul / S&P + 8 autres indices (data/download_multi.py)
+#   objectif  : supervisé (= PatchTST refit) / auto-supervisé par masquage (SSL)
+# ~2 h 30 au total sur CPU (le SSL multi-actifs est le plus long, ~1 h 20).
+PRETRAINED = [
+    (PatchTSTPretrained.variant("PatchTST SSL multi-actifs", pretrain="ssl"), "YS"),
+    (PatchTSTPretrained.variant("PatchTST SSL S&P seul", pretrain="ssl", assets=()), "YS"),
+    (PatchTSTPretrained.variant("PatchTST supervisé multi-actifs", pretrain="supervised"), "YS"),
+    (PatchTSTPretrained.variant("PatchTST zéro-shot autres indices", pretrain="supervised",
+                                include_target=False, finetune=False), "YS"),
+]
+ALL_MODELS = MODELS + VARIANTS + EXTENSIONS + PRETRAINED
 REGIMES = {
     "Krach Covid (20/02-30/04/2020)": ("2020-02-20", "2020-04-30"),
     "Année 2022": ("2022-01-01", "2022-12-31"),
@@ -67,6 +79,12 @@ DM_PAIRS_VARIANTS = [(m.name, ref) for m, _ in VARIANTS for ref in ("HAR", "Patc
 # GARCH contre les autres modèles (PatchTST refit = PatchTST de référence)
 DM_PAIRS_GARCH = [("GARCH", "Naïf"), ("GARCH", "HAR"), ("PatchTST refit", "GARCH"),
                   ("PatchTST", "GARCH"), ("GARCH", "GARCH brut")]
+# Pré-entraînement : chaque variante contre la référence et HAR, puis les contrastes du plan 2 x 2
+_SSL_M, _SSL_S, _SUP_M, _ZS = (m.name for m, _ in PRETRAINED)
+DM_PAIRS_PRETRAINED = [(m.name, ref) for m, _ in PRETRAINED for ref in ("PatchTST refit", "HAR")] + [
+    (_SSL_M, _SSL_S),   # + autres indices, à objectif SSL fixé
+    (_SSL_M, _SUP_M),   # SSL vs supervisé, à données multi-actifs fixées
+]
 VOL_WINDOW = 22  # vol ex ante = moyenne de la variance sur les 22 jours précédents
 
 
@@ -86,7 +104,7 @@ def run_model(model_cls, freq: str, var: pd.Series, checkpoint: bool = True,
     for fold in walk_forward(var.index, first_test=FIRST_TEST, freq=freq):
         if done is not None and fold.test_start <= done.index.max():
             continue
-        if freq != "YS" and fold.test_start.month == 1 and model_cls is not HAR:
+        if fold.test_start.month == 1 and model_cls not in (HAR, Naive):
             print(f"  {pd.Timestamp.now():%H:%M}  {fold.test_start.year}", flush=True)
         fit = fold.fit_mask(var.index)
         if getattr(model_cls, "needs_returns", False):  # GARCH : modèle des rendements
@@ -147,6 +165,31 @@ def main(reuse: bool = False) -> None:
         print(dm.drop(columns=["p_a_better", "lags"]))
 
     plot_forecasts(fc, names)
+    har_by_asset()
+
+
+def har_by_asset(end: str = FIRST_TEST) -> None:
+    """Diagnostic : coefficients HAR de chaque indice, estimés avant la période de test.
+    Des coefficients proches signifient une dynamique de volatilité proche."""
+    rows = {}
+    for name in ("gspc", *DEFAULT_ASSETS):
+        try:
+            var = build_volatility(load_prices(name))["gk_var"]
+        except FileNotFoundError:
+            continue
+        var = var[var.index < end]
+        m = HAR().fit(var)
+        rows[name] = {**m.params.round(3).to_dict(), "persistance (b_d+b_w+b_m)":
+                      round(m.params[["log_rv_d", "log_rv_w", "log_rv_m"]].sum(), 3),
+                      "log var moyenne": round(np.log(var).mean(), 2),
+                      "écart-type log var": round(np.log(var).std(), 2),
+                      "jours": len(var)}
+    if len(rows) > 1:
+        table = pd.DataFrame(rows).T
+        table.index.name = "indice"
+        table.to_csv(RESULTS / "multi_assets_har.csv")
+        print("\nCoefficients HAR par indice (avant 2017) :")
+        print(table.to_string())
 
 
 def regime_masks(index: pd.DatetimeIndex) -> dict[str, np.ndarray]:
@@ -175,7 +218,7 @@ def diebold_mariano(fc: pd.DataFrame, var: pd.Series) -> pd.DataFrame:
     regime = vol_regime(var, fc.index)
     for level in regime.cat.categories:
         groups[level] = (regime == level).to_numpy()
-    pairs = DM_PAIRS + [p for p in DM_PAIRS_VARIANTS + DM_PAIRS_GARCH
+    pairs = DM_PAIRS + [p for p in DM_PAIRS_VARIANTS + DM_PAIRS_GARCH + DM_PAIRS_PRETRAINED
                         if p[0] in fc.columns and p[1] in fc.columns]
     return pd.concat({k: dm_table(fc[m], pairs) for k, m in groups.items()},
                      names=["Période"])

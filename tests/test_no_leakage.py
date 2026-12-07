@@ -115,3 +115,80 @@ def test_garch_ignores_target_day_and_future(model_cls, var):
     shocked_ret[shocked_ret.index >= d] *= 50
     after = model.predict(shocked_var, ret=shocked_ret).loc[d]
     assert before == pytest.approx(after)
+
+
+# ---------------------------------------------------------------- pré-entraînement multi-actifs
+
+def tiny_pretrained(panel, **kw):
+    from src.models.patchtst_multi import PatchTSTPretrained, PretrainConfig
+    cfg = PretrainConfig(lookback=32, patch_len=8, stride=4, d_model=16, n_heads=2, n_layers=1, d_ff=32,
+                         max_epochs=2, pretrain_max_epochs=2, probe_epochs=1, n_seeds=1,
+                         assets=tuple(panel), **kw)
+    return PatchTSTPretrained(cfg, panel=panel)
+
+
+@pytest.fixture
+def panel(var):
+    """Deux « autres indices » : des versions bruitées de la série cible, sur des calendriers
+    différents (jours fériés propres à chaque place)."""
+    rng = np.random.default_rng(2)
+    out = {}
+    for k, name in enumerate(["idx_a", "idx_b"]):
+        v = var * np.exp(0.3 * rng.standard_normal(len(var)))
+        out[name] = v.drop(v.index[k::37])
+    return out
+
+
+PRETRAIN_VARIANTS = {
+    "ssl_multi": {"pretrain": "ssl"},
+    "supervise_multi": {"pretrain": "supervised"},
+    "zero_shot": {"pretrain": "supervised", "include_target": False, "finetune": False},
+}
+
+
+@pytest.mark.parametrize("kw", PRETRAIN_VARIANTS.values(), ids=list(PRETRAIN_VARIANTS))
+def test_pretraining_ignores_other_assets_after_cutoff(kw, var, panel):
+    """Choquer les autres indices à partir du 1er jour de test (et même la veille au soir
+    pour les places asiatiques : date >= début du test) ne change ni l'entraînement ni la
+    prévision : le panel est coupé à la dernière date d'entraînement du S&P 500."""
+    test_start = pd.Timestamp("2015-01-01")
+    fit = var[var.index < test_start]
+    d = pd.Timestamp("2015-03-16")
+    shocked = {k: v.where(v.index < test_start, v * 50) for k, v in panel.items()}
+    a = tiny_pretrained(panel, **kw).fit(fit)
+    b = tiny_pretrained(shocked, **kw).fit(fit)
+    assert a.pretrain_sizes == b.pretrain_sizes
+    assert a.predict(var).loc[d] == pytest.approx(b.predict(var).loc[d], rel=1e-6)
+
+
+def test_pretraining_windows_stop_before_val_start(var, panel):
+    """Le pré-entraînement s'arrête à val_start ; la période [val_start, test) ne sert qu'à
+    l'early stopping."""
+    model = tiny_pretrained(panel, pretrain="ssl")
+    fit = var[var.index < "2015-01-01"]
+    val_start = pd.Timestamp("2013-01-01")
+    Xtr, _, Xva, _ = model._pretrain_windows(fit, val_start)
+    n_tr = sum((v.index < val_start).sum() - 32 for v in [*panel.values(), fit])
+    n_va = sum(((v.index >= val_start) & (v.index <= fit.index.max())).sum() for v in [*panel.values(), fit])
+    assert len(Xtr) == n_tr and len(Xva) == n_va
+
+
+@pytest.mark.parametrize("kw", PRETRAIN_VARIANTS.values(), ids=list(PRETRAIN_VARIANTS))
+def test_pretrained_forecast_ignores_target_day_and_future(kw, var, panel):
+    d = pd.Timestamp("2020-03-16")
+    model = tiny_pretrained(panel, **kw).fit(var[var.index < "2020-01-01"])
+    before = model.predict(var).loc[d]
+    shocked = var.copy()
+    shocked[shocked.index >= d] *= 50
+    assert before == pytest.approx(model.predict(shocked).loc[d])
+
+
+def test_ssl_mask_hides_values_from_every_patch():
+    """Une valeur masquée ne doit apparaître dans aucun patch d'entrée (patchs chevauchants)."""
+    import torch
+    from src.models.patchtst_multi import block_mask
+    m = block_mask(64, 96, 8, 0.4, torch.Generator().manual_seed(0))
+    assert m.shape == (64, 96)
+    blocks = m.view(64, 12, 8)
+    assert (blocks.all(-1) | ~blocks.any(-1)).all()   # blocs entiers alignés sur le pas
+    assert (blocks.all(-1).sum(1) == 5).all()          # 40 % de 12 blocs

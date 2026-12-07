@@ -1,0 +1,9 @@
+nom,ticker,indice,début,fin,jours bruts,jours conservés,journées plates,Open = clôture veille (%)
+fchi,^FCHI,CAC 40 (France),2000-01-03,2026-12-04,6883,6882,1,0.0
+gdaxi,^GDAXI,DAX (Allemagne),2000-01-03,2026-12-04,6839,6839,0,0.1
+ftse,^FTSE,FTSE 100 (Royaume-Uni),2000-01-04,2026-12-04,6803,6803,0,94.9
+stoxx50e,^STOXX50E,Euro Stoxx 50 (zone euro),2007-03-30,2026-12-04,4936,4928,8,0.2
+n225,^N225,Nikkei 225 (Japon),2000-01-04,2026-12-04,6593,6592,1,0.0
+hsi,^HSI,Hang Seng (Hong Kong),2000-01-03,2026-12-04,6635,6635,0,0.1
+ixic,^IXIC,Nasdaq Composite (États-Unis),2000-01-03,2026-12-04,6772,6772,0,0.1
+rut,^RUT,Russell 2000 (États-Unis),2000-01-03,2026-12-04,6772,6772,0,22.8

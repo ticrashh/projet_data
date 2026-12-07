@@ -67,6 +67,27 @@ sur toute la période (GARCH vs HAR : +5,7 en MSE, +3,0 en QLIKE ; PatchTST refi
 p < 0,01). Pendant le krach Covid et en 2022, les écarts ne sont pas significatifs. Résultat attendu :
 HAR exploite directement la volatilité réalisée, plus informative que les seuls rendements de clôture.
 
+### Extension : pré-entraînement multi-actifs (en cours)
+
+Question : pré-entraîner PatchTST sur d'autres indices (CAC 40, DAX, FTSE 100, Euro Stoxx 50,
+Nikkei 225, Hang Seng, Nasdaq, Russell 2000) puis l'affiner sur le S&P 500 améliore-t-il la prévision ?
+Code : `src/models/patchtst_multi.py`, données : `data/download_multi.py`.
+
+Trois phases : pré-entraînement (auto-supervisé par masquage de 40 % des blocs de 8 jours, ou
+supervisé), sonde linéaire (tête seule), puis fine-tuning complet sur le S&P 500 et réentraînement sur
+train + val, comme « PatchTST refit ». Plan 2 x 2 pour séparer l'effet du masquage (SSL) de celui du
+volume de données, plus un test zéro-shot (modèle qui n'a jamais vu le S&P 500) :
+
+| | S&P 500 seul | S&P 500 + 8 indices |
+| --- | --- | --- |
+| Supervisé | PatchTST refit (référence) | PatchTST supervisé multi-actifs |
+| SSL puis fine-tuning | PatchTST SSL S&P seul | PatchTST SSL multi-actifs |
+
+Walk-forward strict : pour chaque année de test, tous les indices sont coupés à la veille du premier
+jour de test, et le pré-entraînement s'arrête au début de la validation. Les hyperparamètres du
+pré-entraînement (masque 40 %, sonde 5 époques, taux 2e-4 au fine-tuning) sont fixés a priori, sans
+réglage sur le test. `results/multi_assets_har.csv` compare les coefficients HAR des indices.
+
 ## Installation
 
 ```bash
@@ -79,6 +100,7 @@ pip install -r requirements.txt
 
 ```bash
 python data/download.py
+python data/download_multi.py   # autres indices, pour le pré-entraînement multi-actifs
 ```
 
 Télécharge les cours journaliers de ^GSPC (2000 → aujourd'hui) avec yfinance, les nettoie (jours sans
@@ -103,11 +125,11 @@ python -m pytest           # tests anti-fuite et tests du Diebold-Mariano
 ## Arborescence
 
 ```
-├── data/download.py     # téléchargement et nettoyage
+├── data/download.py     # téléchargement et nettoyage (download_multi.py : autres indices)
 ├── src/
 │   ├── features.py      # Garman-Klass, Parkinson, log
 │   ├── splits.py        # walk-forward
-│   ├── models/          # naive.py, har.py, garch.py, patchtst.py
+│   ├── models/          # naive.py, har.py, garch.py, patchtst.py, patchtst_multi.py
 │   └── evaluate.py      # MSE, QLIKE, test de Diebold-Mariano
 ├── tests/               # tests anti-fuite, tests du Diebold-Mariano
 ├── notebooks/           # 01 exploration, 02 pipeline de bout en bout
