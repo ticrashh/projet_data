@@ -25,6 +25,7 @@ import pandas as pd
 
 from src.evaluate import dm_table, metrics_table
 from src.features import build_volatility, load_prices
+from src.models.garch import GARCH, GARCHRaw
 from src.models.har import HAR
 from src.models.naive import Naive
 from src.models.patchtst import PatchTST
@@ -50,7 +51,9 @@ VARIANTS = [
     (PatchTST.variant("PatchTST refit trimestriel", refit=True), "QS"),
     (PatchTST.variant("PatchTST refit mensuel", refit=True), "MS"),
 ]
-ALL_MODELS = MODELS + VARIANTS
+# Extension 2 du cahier des charges : GARCH(1,1) sur les rendements, réestimé chaque mois.
+EXTENSIONS = [(GARCH, "MS"), (GARCHRaw, "MS")]
+ALL_MODELS = MODELS + VARIANTS + EXTENSIONS
 REGIMES = {
     "Krach Covid (20/02-30/04/2020)": ("2020-02-20", "2020-04-30"),
     "Année 2022": ("2022-01-01", "2022-12-31"),
@@ -61,10 +64,14 @@ DM_PAIRS = [("PatchTST", "HAR"), ("PatchTST", "Naïf"), ("HAR", "Naïf")]
 # aussi contre « PatchTST refit » (annuel), pour isoler l'effet de chaque changement.
 DM_PAIRS_VARIANTS = [(m.name, ref) for m, _ in VARIANTS for ref in ("HAR", "PatchTST")] + \
     [(m.name, VARIANTS[0][0].name) for m, _ in VARIANTS[1:]]
+# GARCH contre les autres modèles (PatchTST refit = PatchTST de référence)
+DM_PAIRS_GARCH = [("GARCH", "Naïf"), ("GARCH", "HAR"), ("PatchTST refit", "GARCH"),
+                  ("PatchTST", "GARCH"), ("GARCH", "GARCH brut")]
 VOL_WINDOW = 22  # vol ex ante = moyenne de la variance sur les 22 jours précédents
 
 
-def run_model(model_cls, freq: str, var: pd.Series, checkpoint: bool = True) -> pd.DataFrame:
+def run_model(model_cls, freq: str, var: pd.Series, checkpoint: bool = True,
+              ret: pd.Series | None = None) -> pd.DataFrame:
     """Prévisions hors échantillon (log et variance) d'un modèle, en walk-forward.
 
     Reprise après interruption : les prévisions déjà faites sont enregistrées dans
@@ -81,8 +88,13 @@ def run_model(model_cls, freq: str, var: pd.Series, checkpoint: bool = True) -> 
             continue
         if freq != "YS" and fold.test_start.month == 1 and model_cls is not HAR:
             print(f"  {pd.Timestamp.now():%H:%M}  {fold.test_start.year}", flush=True)
-        model = model_cls().fit(var[fold.fit_mask(var.index)], val_start=fold.val_start)
-        log_fc = model.predict(var)[fold.test_mask(var.index)]
+        fit = fold.fit_mask(var.index)
+        if getattr(model_cls, "needs_returns", False):  # GARCH : modèle des rendements
+            model = model_cls().fit(var[fit], val_start=fold.val_start, ret=ret[fit])
+            log_fc = model.predict(var, ret=ret)[fold.test_mask(var.index)]
+        else:
+            model = model_cls().fit(var[fit], val_start=fold.val_start)
+            log_fc = model.predict(var)[fold.test_mask(var.index)]
         parts.append(pd.DataFrame({
             "log": log_fc,
             "var": np.exp(log_fc + model.bias_correction),
@@ -111,7 +123,7 @@ def main(reuse: bool = False) -> None:
     todo = [(m, f) for m, f in ALL_MODELS if m.name not in fc.columns]
     for model_cls, freq in todo:
         print(f"{model_cls.name} ...", flush=True)
-        out = run_model(model_cls, freq, var)
+        out = run_model(model_cls, freq, var, ret=vol["ret"])
         fc[model_cls.name], fc[f"{model_cls.name}_var"] = out["log"], out["var"]
         fc = fc.dropna()
         fc.index.name = "Date"
@@ -163,13 +175,14 @@ def diebold_mariano(fc: pd.DataFrame, var: pd.Series) -> pd.DataFrame:
     regime = vol_regime(var, fc.index)
     for level in regime.cat.categories:
         groups[level] = (regime == level).to_numpy()
-    pairs = DM_PAIRS + [p for p in DM_PAIRS_VARIANTS if p[0] in fc.columns]
+    pairs = DM_PAIRS + [p for p in DM_PAIRS_VARIANTS + DM_PAIRS_GARCH
+                        if p[0] in fc.columns and p[1] in fc.columns]
     return pd.concat({k: dm_table(fc[m], pairs) for k, m in groups.items()},
                      names=["Période"])
 
 
 def plot_forecasts(fc: pd.DataFrame, names: list[str]) -> None:
-    colors = {"Naïf": "#7f8c8d", "HAR": "#1f4e79", "PatchTST": "#d68910"}
+    colors = {"Naïf": "#7f8c8d", "HAR": "#1f4e79", "PatchTST": "#d68910", "GARCH": "#1e8449"}
     ann = lambda v: np.sqrt(v * 252) * 100  # variance journalière -> vol annualisée en %
 
     fig, axes = plt.subplots(2, 1, figsize=(11, 7))

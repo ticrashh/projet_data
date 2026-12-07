@@ -10,4 +10,4 @@ matplotlib==3.11.2
 jupyter==1.1.1
 ipykernel==7.4.0
 pytest==9.2.0
-# À ajouter plus tard : arch (GARCH, extension)
+arch==9.0.0           # GARCH(1,1), extension 2

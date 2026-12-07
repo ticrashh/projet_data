@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.models.garch import GARCH, GARCHRaw
 from src.models.har import HAR, har_features
 from src.models.naive import Naive
 from src.models.patchtst import PatchTST, PatchTSTConfig, make_windows
@@ -96,3 +97,21 @@ def test_refit_uses_train_and_val(var):
     model = tiny_patchtst(refit=True).fit(var[var.index < "2015-01-01"], val_start=pd.Timestamp("2013-01-01"))
     assert 1 <= model.n_epochs <= 2
     assert all(len(h["refit_train"]) == model.n_epochs for h in model.history)
+
+
+@pytest.mark.parametrize("model_cls", [GARCH, GARCHRaw], ids=["garch", "garch_brut"])
+def test_garch_ignores_target_day_and_future(model_cls, var):
+    """GARCH : choquer les rendements et la variance du jour d et après ne change pas
+    la prévision du jour d."""
+    rng = np.random.default_rng(1)
+    ret = pd.Series(np.sqrt(var) * rng.standard_normal(len(var)), index=var.index)
+    d = pd.Timestamp("2020-03-16")
+    fit = var.index < "2020-01-01"
+    model = model_cls().fit(var[fit], ret=ret[fit])
+    before = model.predict(var, ret=ret).loc[d]
+
+    shocked_var, shocked_ret = var.copy(), ret.copy()
+    shocked_var[shocked_var.index >= d] *= 50
+    shocked_ret[shocked_ret.index >= d] *= 50
+    after = model.predict(shocked_var, ret=shocked_ret).loc[d]
+    assert before == pytest.approx(after)

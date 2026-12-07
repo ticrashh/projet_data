@@ -47,6 +47,26 @@ PatchTST/HAR passent 5 % (PatchTST en 2017, HAR en 2018 et en volatilité ex ant
 reste compatible avec le hasard vu le nombre de tests. Pendant le krach Covid (50 jours), rien n'est
 significatif, pas même face au naïf. Détail : `results/diebold_mariano.csv`.
 
+### Extension : GARCH(1,1)
+
+GARCH(1,1) estimé avec `arch` sur les rendements journaliers (moyenne constante, loi normale),
+réestimé chaque mois comme HAR, même période de test. GARCH modélise la variance des rendements
+clôture-à-clôture (nuit comprise), pas la variance intrajournalière de Garman-Klass : son niveau est
+donc décalé. « GARCH » recale ce niveau par une constante estimée sur le passé seulement ; « GARCH brut »
+garde la variance conditionnelle telle quelle.
+
+| Modèle | MSE (log) | QLIKE | Covid : MSE / QLIKE | 2022 : MSE / QLIKE |
+| --- | --- | --- | --- | --- |
+| HAR | 0,716 | 0,386 | 0,888 / 0,492 | 0,618 / 0,315 |
+| PatchTST refit | 0,714 | 0,386 | 0,771 / 0,408 | 0,600 / 0,298 |
+| GARCH | 0,830 | 0,421 | 1,073 / 0,508 | 0,659 / 0,340 |
+| GARCH brut | 1,821 | 0,561 | 2,430 / 0,696 | 1,256 / 0,423 |
+
+GARCH bat le naïf (DM : −4,4 en MSE, −8,1 en QLIKE) mais **HAR et PatchTST battent GARCH**
+sur toute la période (GARCH vs HAR : +5,7 en MSE, +3,0 en QLIKE ; PatchTST refit vs GARCH : −5,4 et −2,7,
+p < 0,01). Pendant le krach Covid et en 2022, les écarts ne sont pas significatifs. Résultat attendu :
+HAR exploite directement la volatilité réalisée, plus informative que les seuls rendements de clôture.
+
 ## Installation
 
 ```bash
@@ -87,7 +107,7 @@ python -m pytest           # tests anti-fuite et tests du Diebold-Mariano
 ├── src/
 │   ├── features.py      # Garman-Klass, Parkinson, log
 │   ├── splits.py        # walk-forward
-│   ├── models/          # naive.py, har.py, patchtst.py
+│   ├── models/          # naive.py, har.py, garch.py, patchtst.py
 │   └── evaluate.py      # MSE, QLIKE, test de Diebold-Mariano
 ├── tests/               # tests anti-fuite, tests du Diebold-Mariano
 ├── notebooks/           # 01 exploration, 02 pipeline de bout en bout
