@@ -67,7 +67,7 @@ sur toute la période (GARCH vs HAR : +5,7 en MSE, +3,0 en QLIKE ; PatchTST refi
 p < 0,01). Pendant le krach Covid et en 2022, les écarts ne sont pas significatifs. Résultat attendu :
 HAR exploite directement la volatilité réalisée, plus informative que les seuls rendements de clôture.
 
-### Extension : pré-entraînement multi-actifs (en cours)
+### Extension : pré-entraînement multi-actifs
 
 Question : pré-entraîner PatchTST sur d'autres indices (CAC 40, DAX, FTSE 100, Euro Stoxx 50,
 Nikkei 225, Hang Seng, Nasdaq, Russell 2000) puis l'affiner sur le S&P 500 améliore-t-il la prévision ?
@@ -87,6 +87,22 @@ Walk-forward strict : pour chaque année de test, tous les indices sont coupés 
 jour de test, et le pré-entraînement s'arrête au début de la validation. Les hyperparamètres du
 pré-entraînement (masque 40 %, sonde 5 époques, taux 2e-4 au fine-tuning) sont fixés a priori, sans
 réglage sur le test. `results/multi_assets_har.csv` compare les coefficients HAR des indices.
+
+Résultats (2017-2026, 2 493 jours ; DM = Diebold-Mariano, stat < 0 : le 1er modèle est meilleur) :
+
+| Modèle | MSE (log) | QLIKE | Covid : MSE / QLIKE | 2022 : MSE / QLIKE |
+| --- | --- | --- | --- | --- |
+| HAR | 0,716 | 0,386 | 0,888 / 0,492 | 0,618 / 0,315 |
+| PatchTST refit (référence) | 0,714 | 0,386 | 0,771 / 0,408 | 0,600 / 0,298 |
+| PatchTST SSL S&P seul | 0,715 | 0,388 | 0,875 / 0,465 | 0,606 / 0,299 |
+| PatchTST supervisé multi-actifs | **0,709** | **0,383** | 0,726 / **0,372** | 0,615 / 0,302 |
+| PatchTST SSL multi-actifs | 0,710 | 0,384 | **0,725** / 0,398 | 0,625 / 0,304 |
+| PatchTST zéro-shot autres indices | 0,719 | 0,390 | 0,857 / 0,447 | 0,612 / 0,311 |
+
+- **Plus de données : gain faible, surtout en crise.** Ajouter les 8 indices fait baisser la MSE d'environ 0,7 % (supervisé multi-actifs vs refit : DM −1,70, p = 0,09 ; non significatif sur toute la période). Le gain se concentre dans les périodes agitées : krach Covid (MSE 0,73 contre 0,77, et le supervisé multi-actifs bat HAR en QLIKE, p = 0,02) et 2018 (p < 0,05). En 2022, les variantes multi-actifs font un peu moins bien.
+- **Le masquage (SSL) n'apporte rien.** À données égales, SSL et supervisé font jeu égal (S&P seul : +0,37, p = 0,71 ; multi-actifs : +0,41, p = 0,68). Sur le S&P seul, le SSL fait même moins bien pendant le Covid (p = 0,04).
+- **Les indices partagent la même dynamique.** Le modèle zéro-shot, qui n'a jamais vu le S&P 500, fait jeu égal avec HAR (p = 0,68) et avec PatchTST refit (p = 0,34). Les coefficients HAR avant 2017 sont proches d'un indice à l'autre (persistance 0,87 à 0,95, poids mensuel ≈ 0,37 partout), un peu moins persistants pour les places asiatiques.
+- Limites : vu le nombre de tests par sous-période, quelques p < 5 % peuvent être dus au hasard ; le Covid ne compte que 50 jours. FTSE (95 % des jours) et Russell 2000 (23 %) ont un Open égal à la clôture de la veille, donc une variance de Garman-Klass plus bruitée. Hyperparamètres du pré-entraînement non réglés.
 
 ## Installation
 
