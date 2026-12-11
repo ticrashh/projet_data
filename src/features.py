@@ -14,6 +14,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 PROCESSED_DIR = ROOT / "data" / "processed"
+RAW_DIR = ROOT / "data" / "raw"
 
 TRADING_DAYS = 252  # jours de bourse par an, pour annualiser
 
@@ -24,6 +25,20 @@ def load_prices(name: str = "gspc") -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"{path} introuvable : lancer d'abord `python data/download.py`.")
     return pd.read_csv(path, index_col="Date", parse_dates=True)
+
+
+def load_vix(index: pd.DatetimeIndex) -> pd.Series:
+    """Clôture du VIX, alignée sur les jours de bourse `index`.
+
+    On part des cours bruts (le nettoyage OHLC de data/download.py sert à Garman-Klass, pas
+    à une simple clôture). Un jour manquant reprend la dernière valeur connue, jamais la suivante.
+    """
+    path = RAW_DIR / "vix_raw.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} introuvable : lancer d'abord `python data/download.py --ticker ^VIX`.")
+    close = pd.read_csv(path, index_col="Date", parse_dates=True)["Close"].dropna()
+    close = close[~close.index.duplicated(keep="last")].sort_index()
+    return close.reindex(close.index.union(index)).ffill().reindex(index).rename("vix")
 
 
 def log_returns(close: pd.Series) -> pd.Series:

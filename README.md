@@ -104,6 +104,34 @@ Résultats (2017-2026, 2 493 jours ; DM = Diebold-Mariano, stat < 0 : le 1er mod
 - **Les indices partagent la même dynamique.** Le modèle zéro-shot, qui n'a jamais vu le S&P 500, fait jeu égal avec HAR (p = 0,68) et avec PatchTST refit (p = 0,34). Les coefficients HAR avant 2017 sont proches d'un indice à l'autre (persistance 0,87 à 0,95, poids mensuel ≈ 0,37 partout), un peu moins persistants pour les places asiatiques.
 - Limites : vu le nombre de tests par sous-période, quelques p < 5 % peuvent être dus au hasard ; le Covid ne compte que 50 jours. FTSE (95 % des jours) et Russell 2000 (23 %) ont un Open égal à la clôture de la veille, donc une variance de Garman-Klass plus bruitée. Hyperparamètres du pré-entraînement non réglés.
 
+### Extension : HAR-X (rendements passés et VIX)
+
+Question : les rendements passés et le VIX améliorent-ils HAR, avant de les ajouter à PatchTST ?
+Code : `src/models/harx.py`. Même régression linéaire que HAR, réestimée chaque mois, avec en plus
+des variables connues à la clôture de la veille, fixées a priori :
+
+- **rendements** (HAR-R) : rendement de la veille, sa partie négative, et partie négative du rendement
+  moyen sur 5 et 22 jours (effet de levier) ;
+- **VIX** (HAR-VIX) : log de la variance implicite du VIX ; **HAR-X** combine les deux.
+
+| Modèle | MSE (log) | QLIKE | Covid : MSE / QLIKE | 2022 : MSE / QLIKE |
+| --- | --- | --- | --- | --- |
+| HAR | 0,716 | 0,386 | 0,888 / 0,492 | 0,618 / 0,315 |
+| PatchTST refit | 0,714 | 0,386 | 0,771 / 0,408 | 0,600 / 0,298 |
+| PatchTST supervisé multi-actifs | 0,709 | 0,383 | 0,726 / 0,372 | 0,615 / 0,302 |
+| HAR-R | 0,671 | 0,358 | 0,810 / 0,406 | 0,561 / 0,282 |
+| HAR-VIX | 0,669 | 0,345 | **0,589** / **0,311** | 0,537 / 0,266 |
+| HAR-X | **0,649** | **0,337** | 0,721 / 0,371 | **0,525** / **0,260** |
+
+- **Les deux variables aident nettement.** HAR-X réduit la MSE de 9 % et le QLIKE de 13 % par rapport
+  à HAR (DM : −5,9 et −5,3, p < 0,001). Il bat aussi PatchTST refit (−5,4 et −4,9) et le multi-actifs
+  (−5,0 et −4,8), tous deux sans variable exogène.
+- **Elles sont complémentaires.** HAR-X bat HAR-R (p = 0,003 en MSE) et HAR-VIX (p < 0,001 en MSE, 0,01 en QLIKE).
+- **Covid : pas de conclusion.** Sur 50 jours, aucun écart face à HAR n'est significatif à 5 %. HAR-VIX y a les
+  plus faibles erreurs ; y ajouter les rendements les augmente (écart non significatif).
+- Comparer HAR-X à PatchTST mesure ici l'apport des variables, pas celui de l'architecture : il faut
+  donner les mêmes entrées à PatchTST pour trancher.
+
 ## Installation
 
 ```bash
@@ -116,6 +144,7 @@ pip install -r requirements.txt
 
 ```bash
 python data/download.py
+python data/download.py --ticker ^VIX   # VIX, pour HAR-X
 python data/download_multi.py   # autres indices, pour le pré-entraînement multi-actifs
 ```
 
@@ -145,7 +174,7 @@ python -m pytest           # tests anti-fuite et tests du Diebold-Mariano
 ├── src/
 │   ├── features.py      # Garman-Klass, Parkinson, log
 │   ├── splits.py        # walk-forward
-│   ├── models/          # naive.py, har.py, garch.py, patchtst.py, patchtst_multi.py
+│   ├── models/          # naive.py, har.py, harx.py, garch.py, patchtst.py, patchtst_multi.py
 │   └── evaluate.py      # MSE, QLIKE, test de Diebold-Mariano
 ├── tests/               # tests anti-fuite, tests du Diebold-Mariano
 ├── notebooks/           # 01 exploration, 02 pipeline de bout en bout

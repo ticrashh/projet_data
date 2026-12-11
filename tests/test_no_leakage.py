@@ -9,6 +9,7 @@ import pytest
 
 from src.models.garch import GARCH, GARCHRaw
 from src.models.har import HAR, har_features
+from src.models.harx import HARReturns, HARVIX, HARX
 from src.models.naive import Naive
 from src.models.patchtst import PatchTST, PatchTSTConfig, make_windows
 from src.splits import walk_forward
@@ -115,6 +116,58 @@ def test_garch_ignores_target_day_and_future(model_cls, var):
     shocked_ret[shocked_ret.index >= d] *= 50
     after = model.predict(shocked_var, ret=shocked_ret).loc[d]
     assert before == pytest.approx(after)
+
+
+@pytest.fixture
+def exog(var):
+    rng = np.random.default_rng(3)
+    noise = rng.standard_normal((2, len(var)))
+    return pd.DataFrame({"ret": np.sqrt(var) * noise[0],
+                         "vix": 100 * np.sqrt(252 * var) * np.exp(0.1 * noise[1])}, index=var.index)
+
+
+HARX_MODELS = [HARReturns, HARVIX, HARX]
+
+
+@pytest.mark.parametrize("model_cls", HARX_MODELS, ids=["har_r", "har_vix", "har_x"])
+def test_harx_ignores_target_day_and_future(model_cls, var, exog):
+    """HAR-X : choquer la variance, les rendements et le VIX du jour d et après ne change pas
+    la prévision du jour d... mais change celle du lendemain (le test a bien de la puissance)."""
+    d = pd.Timestamp("2020-03-16")
+    fit = var.index < "2020-01-01"
+    model = model_cls().fit(var[fit], exog=exog[fit])
+    before = model.predict(var, exog=exog)
+
+    shocked = exog.copy()
+    shocked.loc[shocked.index >= d, "ret"] = -0.10
+    shocked.loc[shocked.index >= d, "vix"] *= 5
+    after_exog = model.predict(var, exog=shocked)          # exogènes seules
+    shocked_var = var.where(var.index < d, var * 50)
+    after_all = model.predict(shocked_var, exog=shocked)   # tout
+    assert before.loc[d] == pytest.approx(after_exog.loc[d], rel=1e-12)
+    assert before.loc[d] == pytest.approx(after_all.loc[d], rel=1e-12)
+    next_day = var.index[var.index.get_loc(d) + 1]
+    assert abs(before.loc[next_day] - after_exog.loc[next_day]) > 1e-3
+
+
+def test_harx_exogenous_features_are_lagged(var, exog):
+    """Les régresseurs de la date d valent bien les observations de la veille."""
+    X = HARX().features(var, exog)
+    d, past = var.index[100], exog.iloc[:100]
+    assert X.loc[d, "ret_d"] == pytest.approx(100 * past["ret"].iloc[-1])
+    assert X.loc[d, "ret_neg_d"] == pytest.approx(min(100 * past["ret"].iloc[-1], 0))
+    assert X.loc[d, "ret_neg_w"] == pytest.approx(min(100 * past["ret"].iloc[-5:].mean(), 0))
+    assert X.loc[d, "ret_neg_m"] == pytest.approx(min(100 * past["ret"].iloc[-22:].mean(), 0))
+    assert X.loc[d, "log_vix"] == pytest.approx(np.log((past["vix"].iloc[-1] / 100) ** 2 / 252))
+
+
+def test_load_vix_fills_gaps_with_past_only(tmp_path, monkeypatch):
+    """Un jour sans VIX reprend la dernière valeur connue, pas la suivante."""
+    from src import features
+    days = pd.bdate_range("2020-01-06", periods=4)
+    pd.DataFrame({"Close": [10.0, 40.0]}, index=pd.Index(days[[0, 3]], name="Date")).to_csv(tmp_path / "vix_raw.csv")
+    monkeypatch.setattr(features, "RAW_DIR", tmp_path)
+    assert features.load_vix(days).tolist() == [10.0, 10.0, 10.0, 40.0]
 
 
 # ---------------------------------------------------------------- pré-entraînement multi-actifs

@@ -24,9 +24,10 @@ import numpy as np
 import pandas as pd
 
 from src.evaluate import dm_table, metrics_table
-from src.features import build_volatility, load_prices
+from src.features import build_volatility, load_prices, load_vix
 from src.models.garch import GARCH, GARCHRaw
 from src.models.har import HAR
+from src.models.harx import HARReturns, HARVIX, HARX
 from src.models.naive import Naive
 from src.models.patchtst import PatchTST
 from src.models.patchtst_multi import DEFAULT_ASSETS, PatchTSTPretrained
@@ -54,6 +55,8 @@ VARIANTS = [
 ]
 # Extension 2 du cahier des charges : GARCH(1,1) sur les rendements, réestimé chaque mois.
 EXTENSIONS = [(GARCH, "MS"), (GARCHRaw, "MS")]
+# HAR + variables exogènes connues la veille : rendements, VIX, puis les deux. Réestimé chaque mois.
+EXOGENOUS = [(HARReturns, "MS"), (HARVIX, "MS"), (HARX, "MS")]
 # Pré-entraînement (src/models/patchtst_multi.py), plan 2 x 2 + zéro-shot, tous en « refit » annuel :
 #   données   : S&P seul / S&P + 8 autres indices (data/download_multi.py)
 #   objectif  : supervisé (= PatchTST refit) / auto-supervisé par masquage (SSL)
@@ -65,7 +68,7 @@ PRETRAINED = [
     (PatchTSTPretrained.variant("PatchTST zéro-shot autres indices", pretrain="supervised",
                                 include_target=False, finetune=False), "YS"),
 ]
-ALL_MODELS = MODELS + VARIANTS + EXTENSIONS + PRETRAINED
+ALL_MODELS = MODELS + VARIANTS + EXTENSIONS + PRETRAINED + EXOGENOUS
 REGIMES = {
     "Krach Covid (20/02-30/04/2020)": ("2020-02-20", "2020-04-30"),
     "Année 2022": ("2022-01-01", "2022-12-31"),
@@ -85,11 +88,16 @@ DM_PAIRS_PRETRAINED = [(m.name, ref) for m, _ in PRETRAINED for ref in ("PatchTS
     (_SSL_M, _SSL_S),   # + autres indices, à objectif SSL fixé
     (_SSL_M, _SUP_M),   # SSL vs supervisé, à données multi-actifs fixées
 ]
+# Variables exogènes : apport de chaque groupe par rapport à HAR, puis HAR-X face aux meilleurs modèles
+DM_PAIRS_EXOGENOUS = [(m.name, "HAR") for m, _ in EXOGENOUS] + [
+    ("HAR-X", "HAR-R"), ("HAR-X", "HAR-VIX"),  # apport du VIX / des rendements, l'autre étant déjà là
+    ("HAR-X", "PatchTST refit"), ("HAR-X", _SUP_M), ("HAR-X", "GARCH"), ("HAR-X", "Naïf"),
+]
 VOL_WINDOW = 22  # vol ex ante = moyenne de la variance sur les 22 jours précédents
 
 
 def run_model(model_cls, freq: str, var: pd.Series, checkpoint: bool = True,
-              ret: pd.Series | None = None) -> pd.DataFrame:
+              ret: pd.Series | None = None, exog: pd.DataFrame | None = None) -> pd.DataFrame:
     """Prévisions hors échantillon (log et variance) d'un modèle, en walk-forward.
 
     Reprise après interruption : les prévisions déjà faites sont enregistrées dans
@@ -110,6 +118,9 @@ def run_model(model_cls, freq: str, var: pd.Series, checkpoint: bool = True,
         if getattr(model_cls, "needs_returns", False):  # GARCH : modèle des rendements
             model = model_cls().fit(var[fit], val_start=fold.val_start, ret=ret[fit])
             log_fc = model.predict(var, ret=ret)[fold.test_mask(var.index)]
+        elif getattr(model_cls, "needs_exog", False):  # HAR-X : rendements et VIX
+            model = model_cls().fit(var[fit], val_start=fold.val_start, exog=exog[fit])
+            log_fc = model.predict(var, exog=exog)[fold.test_mask(var.index)]
         else:
             model = model_cls().fit(var[fit], val_start=fold.val_start)
             log_fc = model.predict(var)[fold.test_mask(var.index)]
@@ -131,6 +142,7 @@ def main(reuse: bool = False) -> None:
     FIGURES.mkdir(parents=True, exist_ok=True)
     vol = build_volatility(load_prices("gspc"))
     var = vol["gk_var"]
+    exog = pd.DataFrame({"ret": vol["ret"], "vix": load_vix(var.index)})
 
     path = RESULTS / "forecasts.csv"
     names = [m.name for m, _ in ALL_MODELS]
@@ -141,7 +153,7 @@ def main(reuse: bool = False) -> None:
     todo = [(m, f) for m, f in ALL_MODELS if m.name not in fc.columns]
     for model_cls, freq in todo:
         print(f"{model_cls.name} ...", flush=True)
-        out = run_model(model_cls, freq, var, ret=vol["ret"])
+        out = run_model(model_cls, freq, var, ret=vol["ret"], exog=exog)
         fc[model_cls.name], fc[f"{model_cls.name}_var"] = out["log"], out["var"]
         fc = fc.dropna()
         fc.index.name = "Date"
@@ -219,6 +231,7 @@ def diebold_mariano(fc: pd.DataFrame, var: pd.Series) -> pd.DataFrame:
     for level in regime.cat.categories:
         groups[level] = (regime == level).to_numpy()
     pairs = DM_PAIRS + [p for p in DM_PAIRS_VARIANTS + DM_PAIRS_GARCH + DM_PAIRS_PRETRAINED
+                        + DM_PAIRS_EXOGENOUS
                         if p[0] in fc.columns and p[1] in fc.columns]
     return pd.concat({k: dm_table(fc[m], pairs) for k, m in groups.items()},
                      names=["Période"])
