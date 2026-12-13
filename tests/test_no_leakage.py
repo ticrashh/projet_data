@@ -12,6 +12,7 @@ from src.models.har import HAR, har_features
 from src.models.harx import HARReturns, HARVIX, HARX
 from src.models.naive import Naive
 from src.models.patchtst import PatchTST, PatchTSTConfig, make_windows
+from src.models.patchtst_x import CHANNELS, PatchTSTX, PatchTSTXAttention, PatchTSTXWindow, exog_windows
 from src.splits import walk_forward
 
 
@@ -245,3 +246,52 @@ def test_ssl_mask_hides_values_from_every_patch():
     blocks = m.view(64, 12, 8)
     assert (blocks.all(-1) | ~blocks.any(-1)).all()   # blocs entiers alignés sur le pas
     assert (blocks.all(-1).sum(1) == 5).all()          # 40 % de 12 blocs
+
+
+TINY = dict(lookback=32, patch_len=8, stride=4, d_model=16, n_heads=2, n_layers=1, d_ff=32,
+            max_epochs=2, n_seeds=1, refit=True)
+
+
+@pytest.mark.parametrize("model_cls", [PatchTSTX, PatchTSTXWindow, PatchTSTXAttention],
+                         ids=["patchtst_x", "patchtst_x_fenetre", "patchtst_x_attn"])
+def test_patchtst_x_ignores_target_day_and_future(model_cls, var, exog):
+    """PatchTST-X : choquer variance, rendements et VIX du jour d et après ne change pas la
+    prévision du jour d, mais change celle du lendemain (via les canaux exogènes seuls)."""
+    d = pd.Timestamp("2020-03-16")
+    fit = var.index < "2020-01-01"
+    model = model_cls(PatchTSTConfig(**TINY)).fit(var[fit], exog=exog[fit])
+    before = model.predict(var, exog=exog)
+
+    shocked = exog.copy()
+    shocked.loc[shocked.index >= d, "ret"] = -0.10
+    shocked.loc[shocked.index >= d, "vix"] *= 5
+    after_exog = model.predict(var, exog=shocked)
+    after_all = model.predict(var.where(var.index < d, var * 50), exog=shocked)
+    assert before.loc[d] == pytest.approx(after_exog.loc[d], rel=1e-6)
+    assert before.loc[d] == pytest.approx(after_all.loc[d], rel=1e-6)
+    next_day = var.index[var.index.get_loc(d) + 1]
+    assert abs(before.loc[next_day] - after_exog.loc[next_day]) > 1e-4
+
+
+def test_patchtst_x_windows_use_only_past(var, exog):
+    L = 10
+    X = exog_windows(var, exog, L)
+    d = var.index[200]
+    np.testing.assert_allclose(X.loc[d, [f"log_var_lag_{k}" for k in range(L, 0, -1)]],
+                               np.log(var.iloc[190:200]))
+    np.testing.assert_allclose(X.loc[d, [f"ret_lag_{k}" for k in range(L, 0, -1)]],
+                               100 * exog["ret"].iloc[190:200])
+    np.testing.assert_allclose(X.loc[d, [f"log_vix_lag_{k}" for k in range(L, 0, -1)]],
+                               np.log((exog["vix"].iloc[190:200] / 100) ** 2 / 252))
+    assert X.shape[1] == len(CHANNELS) * L
+
+
+def test_patchtst_x_return_scale_comes_from_fit_data(var, exog):
+    """L'échelle des rendements est figée au fit, sur les seules données d'entraînement."""
+    fit = var.index < "2015-01-01"
+    shocked = exog.copy()
+    shocked.loc[~fit, "ret"] *= 100  # le futur ne doit pas compter
+    model = PatchTSTX(PatchTSTConfig(**TINY)).fit(var[fit], exog=shocked)
+    expected = (100 * exog.loc[fit, "ret"]).std()
+    assert model.ret_sd == pytest.approx(expected)
+    assert all(float(net.ret_sd) == pytest.approx(expected) for net in model.nets)

@@ -132,6 +132,50 @@ des variables connues à la clôture de la veille, fixées a priori :
 - Comparer HAR-X à PatchTST mesure ici l'apport des variables, pas celui de l'architecture : il faut
   donner les mêmes entrées à PatchTST pour trancher.
 
+### Extension : PatchTST-X (mêmes entrées que HAR-X)
+
+Question : à entrées égales, PatchTST exploite-t-il mieux les rendements et le VIX que HAR-X,
+par exemple grâce à des non-linéarités en crise ? Code : `src/models/patchtst_x.py`.
+
+- **Entrées** : trois canaux sur les 96 derniers jours, tous connus la veille : log de la variance
+  de Garman-Klass, log de la variance implicite du VIX, rendement journalier. Le réseau voit les
+  séries brutes, pas les agrégats de HAR-X ; l'information disponible contient celle de HAR-X.
+- **Intégration des covariables** (choix fixé a priori) : chaque canal passe seul dans le même
+  encodeur (indépendance des canaux, comme le PatchTST d'origine), avec un embedding de canal ;
+  la tête linéaire mélange les représentations des trois canaux. C'est HAR-X avec des
+  régresseurs appris. Variante de contrôle : **attention croisée**, où les patchs des trois canaux
+  forment une seule séquence.
+- **Normalisation** : RevIN sur la cible ; le VIX est normalisé avec les statistiques de la cible
+  (même unité, on garde l'écart variance implicite / réalisée) ; les rendements sont divisés par
+  leur écart-type sur l'entraînement, figé au fit.
+- **Protocole** : celui de PatchTST refit (mêmes hyperparamètres, 5 graines, early stopping puis
+  réentraînement sur train + val, chaque année). Tests anti-fuite : choquer variance, rendements
+  et VIX à partir du jour d ne change pas la prévision de d mais change celle de d+1 ; l'échelle
+  des rendements ne dépend que des données d'entraînement.
+
+| Modèle | MSE (log) | QLIKE | Covid : MSE / QLIKE | 2022 : MSE / QLIKE |
+| --- | --- | --- | --- | --- |
+| HAR | 0,716 | 0,386 | 0,888 / 0,492 | 0,618 / 0,315 |
+| PatchTST refit | 0,714 | 0,386 | 0,771 / 0,408 | 0,600 / 0,298 |
+| HAR-X | 0,649 | **0,337** | **0,721** / **0,371** | **0,525** / **0,260** |
+| PatchTST-X | 0,651 | 0,346 | 0,922 / 0,424 | 0,563 / 0,268 |
+| PatchTST-X attention croisée | **0,646** | 0,343 | 0,907 / 0,401 | 0,557 / 0,267 |
+| PatchTST-X norm. fenêtre (1re version) | 0,733 | 0,383 | 3,733 / 1,389 | 0,545 / 0,269 |
+
+- **Les covariables servent autant au réseau qu'à HAR.** PatchTST-X réduit la MSE de 9 % et le QLIKE
+  de 10 % par rapport à PatchTST refit (p < 0,001), le même gain que HAR-X face à HAR.
+- **Mais pas mieux que HAR-X.** Sur toute la période, égalité (MSE p = 0,79, QLIKE p = 0,13). En crise,
+  c'est HAR-X qui l'emporte : Covid MSE 0,72 contre 0,92 (p = 0,04), 2022 MSE 0,525 contre 0,563
+  (p = 0,02), QLIKE non significatif. Aucune trace de non-linéarité utile que la régression raterait.
+- **Mélanger les canaux dans l'attention ne change rien** (MSE p = 0,09, QLIKE p = 0,18 face à PatchTST-X).
+- **Première version en échec, corrigée après avoir vu le test.** Elle divisait chaque rendement par
+  la volatilité de sa fenêtre : après un mois de février calme, les chutes de mars 2020 valaient 15 à
+  20 de ces unités, bien au-delà de l'entraînement, et le réseau prévoyait des variances absurdes
+  (MSE Covid 3,7). Avec une échelle fixe, mars 2020 ressemble à 2008. Cette correction a été décidée
+  au vu de la période de test : le résultat de PatchTST-X est donc légèrement optimiste, ce qui ne
+  change pas la conclusion (il ne bat pas HAR-X). Elle illustre la fragilité d'un réseau face à des
+  entrées hors distribution, là où une régression linéaire reste raisonnable.
+
 ## Installation
 
 ```bash
@@ -174,7 +218,7 @@ python -m pytest           # tests anti-fuite et tests du Diebold-Mariano
 ├── src/
 │   ├── features.py      # Garman-Klass, Parkinson, log
 │   ├── splits.py        # walk-forward
-│   ├── models/          # naive.py, har.py, harx.py, garch.py, patchtst.py, patchtst_multi.py
+│   ├── models/          # naive.py, har.py, harx.py, garch.py, patchtst.py, patchtst_multi.py, patchtst_x.py
 │   └── evaluate.py      # MSE, QLIKE, test de Diebold-Mariano
 ├── tests/               # tests anti-fuite, tests du Diebold-Mariano
 ├── notebooks/           # 01 exploration, 02 pipeline de bout en bout

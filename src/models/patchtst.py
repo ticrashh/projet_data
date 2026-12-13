@@ -165,13 +165,22 @@ class PatchTST:
         self.bias_correction = 0.0
         self.history: list[dict] = []  # courbes d'apprentissage, une par graine
 
-    def fit(self, var: pd.Series, val_start: pd.Timestamp | None = None) -> "PatchTST":
+    def _inputs(self, var: pd.Series, exog: pd.DataFrame | None = None) -> pd.DataFrame:
+        """Fenêtres d'entrée indexées par la date cible (une ligne par date cible).
+        Point d'extension : PatchTST-X y ajoute ses canaux exogènes."""
+        return make_windows(np.log(var), self.cfg.lookback)
+
+    def _make_net(self, mu: float = 0.0, sd: float = 1.0) -> nn.Module:
+        return PatchTSTNet(self.cfg, mu=mu, sd=sd)
+
+    def fit(self, var: pd.Series, val_start: pd.Timestamp | None = None,
+            exog: pd.DataFrame | None = None) -> "PatchTST":
         """var : variance jusqu'au début du test. Les dates cibles >= val_start servent à
         l'early stopping ; si val_start est absent, les 2 dernières années.
         """
         cfg = self.cfg
         log_var = np.log(var)
-        X, y = make_windows(log_var, cfg.lookback), log_var
+        X, y = self._inputs(var, exog), log_var
         if val_start is None:
             val_start = var.index.max() - pd.DateOffset(years=2)
         is_val = X.index >= val_start
@@ -215,7 +224,7 @@ class PatchTST:
         cfg = self.cfg
         torch.manual_seed(seed)
         np.random.seed(seed)
-        net = PatchTSTNet(cfg, mu=stats[0], sd=stats[1])
+        net = self._make_net(mu=stats[0], sd=stats[1])
         opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.max_epochs, eta_min=1e-5)
         loss_fn = nn.MSELoss()
@@ -262,9 +271,9 @@ class PatchTST:
             print(f"  graine {seed} : {epoch + 1} époques, meilleure {hist['best_epoch']}, val MSE {best:.4f}")
         return net, hist
 
-    def predict(self, var: pd.Series) -> pd.Series:
+    def predict(self, var: pd.Series, exog: pd.DataFrame | None = None) -> pd.Series:
         """Prévision du log de la variance, indexée par la date cible."""
-        X = make_windows(np.log(var), self.cfg.lookback)
+        X = self._inputs(var, exog)
         Xt, _, idx = _tensors(X)
         with torch.no_grad():
             pred = torch.stack([net(Xt) for net in self.nets]).mean(0).squeeze(1).numpy()

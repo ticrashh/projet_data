@@ -31,6 +31,7 @@ from src.models.harx import HARReturns, HARVIX, HARX
 from src.models.naive import Naive
 from src.models.patchtst import PatchTST
 from src.models.patchtst_multi import DEFAULT_ASSETS, PatchTSTPretrained
+from src.models.patchtst_x import PatchTSTX, PatchTSTXAttention, PatchTSTXWindow
 from src.splits import walk_forward
 
 ROOT = Path(__file__).resolve().parent
@@ -68,7 +69,11 @@ PRETRAINED = [
     (PatchTSTPretrained.variant("PatchTST zéro-shot autres indices", pretrain="supervised",
                                 include_target=False, finetune=False), "YS"),
 ]
-ALL_MODELS = MODELS + VARIANTS + EXTENSIONS + PRETRAINED + EXOGENOUS
+# PatchTST avec les entrées de HAR-X (rendements et VIX de la veille, en canaux), protocole
+# PatchTST refit annuel. Mélange des canaux dans la tête (choix principal) ou dans l'attention.
+# « norm. fenêtre » : première version (rendements à l'échelle de la fenêtre), en échec au Covid.
+EXOGENOUS_DL = [(PatchTSTXWindow, "YS"), (PatchTSTX, "YS"), (PatchTSTXAttention, "YS")]
+ALL_MODELS = MODELS + VARIANTS + EXTENSIONS + PRETRAINED + EXOGENOUS + EXOGENOUS_DL
 REGIMES = {
     "Krach Covid (20/02-30/04/2020)": ("2020-02-20", "2020-04-30"),
     "Année 2022": ("2022-01-01", "2022-12-31"),
@@ -92,6 +97,11 @@ DM_PAIRS_PRETRAINED = [(m.name, ref) for m, _ in PRETRAINED for ref in ("PatchTS
 DM_PAIRS_EXOGENOUS = [(m.name, "HAR") for m, _ in EXOGENOUS] + [
     ("HAR-X", "HAR-R"), ("HAR-X", "HAR-VIX"),  # apport du VIX / des rendements, l'autre étant déjà là
     ("HAR-X", "PatchTST refit"), ("HAR-X", _SUP_M), ("HAR-X", "GARCH"), ("HAR-X", "Naïf"),
+]
+# PatchTST-X : apport des covariables au réseau, puis face à HAR-X (qui a les mêmes entrées)
+DM_PAIRS_EXOGENOUS_DL = [(m.name, ref) for m, _ in EXOGENOUS_DL
+                         for ref in ("HAR-X", "PatchTST refit", "HAR", _SUP_M)] + [
+    ("PatchTST-X attention croisée", "PatchTST-X"), ("PatchTST-X", "PatchTST-X norm. fenêtre"),
 ]
 VOL_WINDOW = 22  # vol ex ante = moyenne de la variance sur les 22 jours précédents
 
@@ -231,7 +241,7 @@ def diebold_mariano(fc: pd.DataFrame, var: pd.Series) -> pd.DataFrame:
     for level in regime.cat.categories:
         groups[level] = (regime == level).to_numpy()
     pairs = DM_PAIRS + [p for p in DM_PAIRS_VARIANTS + DM_PAIRS_GARCH + DM_PAIRS_PRETRAINED
-                        + DM_PAIRS_EXOGENOUS
+                        + DM_PAIRS_EXOGENOUS + DM_PAIRS_EXOGENOUS_DL
                         if p[0] in fc.columns and p[1] in fc.columns]
     return pd.concat({k: dm_table(fc[m], pairs) for k, m in groups.items()},
                      names=["Période"])
